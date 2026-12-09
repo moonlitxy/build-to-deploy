@@ -118,6 +118,7 @@ apps:
 	srv := api.NewServer(cfg, eng, k8s.NewClient(fake), nil, fs.FS(nil))
 	// 其余用例验证的是"已连接服务器"后的行为；连接闸门本身由 TestAPIConnModeGate 覆盖
 	srv.SetConnectionEnabled(true)
+	srv.AuthorizeAllServers()
 	return srv.WithRunner(fake), cfg, fake, dir
 }
 
@@ -494,6 +495,8 @@ func TestAPIConnModeGate(t *testing.T) {
 	if !srv.ConnectionEnabled() {
 		t.Fatal("开关应已打开")
 	}
+	// 生产环境由 POST /api/servers/test 建立连接并授权；这里直接模拟该结果
+	srv.AuthorizeServer("s1")
 	fake.outputs["kubectl get namespaces"] = "shuili"
 	if rec := do(t, h, "GET", "/api/k8s/namespaces?serverId=s1", "", nil); rec.Code != 200 {
 		t.Fatalf("已连接后命名空间 = %d %s", rec.Code, rec.Body.String())
@@ -512,6 +515,31 @@ func TestAPIConnModeGate(t *testing.T) {
 	// 非法 body 返回 400
 	if rec := do(t, h, "POST", "/api/conn-mode", `{`, nil); rec.Code != 400 {
 		t.Fatalf("非法 JSON 应 400，实际 %d", rec.Code)
+	}
+}
+
+// 连接 A 不能顺手授权 B：监控页请求未显式连接的服务器必须被拒绝
+func TestAPIPerServerAuthorizationGate(t *testing.T) {
+	srv, _, fake, _ := newTestServer(t)
+	h := srv.Handler()
+	body := `{"id":"s2","name":"备用机","host":"10.0.0.2","port":22,"user":"root","authType":"password","password":"secret"}`
+	if rec := do(t, h, "POST", "/api/servers", body, nil); rec.Code != 200 {
+		t.Fatalf("保存 s2 = %d %s", rec.Code, rec.Body.String())
+	}
+
+	fake.outputs["kubectl get namespaces"] = "shuili"
+	if rec := do(t, h, "GET", "/api/k8s/namespaces?serverId=s1", "", nil); rec.Code != 200 {
+		t.Fatalf("已授权的 s1 应可访问，实际 %d %s", rec.Code, rec.Body.String())
+	}
+	rec := do(t, h, "GET", "/api/k8s/namespaces?serverId=s2", "", nil)
+	if rec.Code != http.StatusPreconditionFailed || !strings.Contains(rec.Body.String(), "尚未连接") {
+		t.Fatalf("未授权的 s2 应 412，实际 %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 模拟用户显式点击 s2 的“连接”后，s2 才被授权
+	srv.AuthorizeServer("s2")
+	if rec := do(t, h, "GET", "/api/k8s/namespaces?serverId=s2", "", nil); rec.Code != 200 {
+		t.Fatalf("显式授权后 s2 应可访问，实际 %d %s", rec.Code, rec.Body.String())
 	}
 }
 

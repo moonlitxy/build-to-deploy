@@ -57,14 +57,18 @@ type Server struct {
 
 	// connMu / connEnabled 全局 SSH 连接开关：启动后默认关闭，除"测试连接/连接服务器"外，
 	// 所有会访问远程服务器的接口都先检查它，避免无人值守地连上目标机器。
-	connMu      sync.Mutex
-	connEnabled bool
+	connMu            sync.Mutex
+	connEnabled       bool
+	authorizedServers map[string]bool
 }
 
 // SetConnectionEnabled 打开/关闭全局 SSH 连接开关
 func (s *Server) SetConnectionEnabled(on bool) {
 	s.connMu.Lock()
 	s.connEnabled = on
+	if !on {
+		s.authorizedServers = make(map[string]bool)
+	}
 	s.connMu.Unlock()
 }
 
@@ -75,14 +79,67 @@ func (s *Server) ConnectionEnabled() bool {
 	return s.connEnabled
 }
 
+// AuthorizeServer 记录用户显式连接过的服务器。连接池可能在网络抖动后重连同一台服务器，
+// 但不会替用户建立到另一台服务器的首条连接。
+func (s *Server) AuthorizeServer(id string) {
+	if id == "" {
+		return
+	}
+	s.connMu.Lock()
+	if s.authorizedServers == nil {
+		s.authorizedServers = make(map[string]bool)
+	}
+	s.authorizedServers[id] = true
+	s.connMu.Unlock()
+}
+
+// RevokeServer 用户断开或删除服务器后撤销授权
+func (s *Server) RevokeServer(id string) {
+	if id == "" {
+		return
+	}
+	s.connMu.Lock()
+	delete(s.authorizedServers, id)
+	s.connMu.Unlock()
+}
+
+// IsServerAuthorized 该服务器是否由用户显式连接过
+func (s *Server) IsServerAuthorized(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.authorizedServers[id]
+}
+
+// AuthorizedServerIDs 返回已显式连接的服务器 ID，供前端区分"已连接"与"仅全局开关打开"
+func (s *Server) AuthorizedServerIDs() []string {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	ids := make([]string, 0, len(s.authorizedServers))
+	for id := range s.authorizedServers {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// AuthorizeAllServers 仅用于测试构造完整的已连接环境；生产环境只能由 testServer 单台授权
+func (s *Server) AuthorizeAllServers() {
+	for _, srv := range s.cfg.ListServers() {
+		s.AuthorizeServer(srv.ID)
+	}
+}
+
 func NewServer(cfg *config.Config, engine *pipeline.Engine, kube *k8s.Client, pool *sshpool.Pool, static fs.FS) *Server {
 	return &Server{
-		cfg:    cfg,
-		engine: engine,
-		kube:   kube,
-		pool:   pool,
-		run:    pool,
-		static: static,
+		cfg:               cfg,
+		engine:            engine,
+		kube:              kube,
+		pool:              pool,
+		run:               pool,
+		static:            static,
+		authorizedServers: make(map[string]bool),
 	}
 }
 
@@ -360,6 +417,7 @@ func (s *Server) deleteServer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.RevokeServer(id)
 	// 删除配置的同时断开其长连接，避免残留连接继续占用远端会话（上面已断开一次，这里兜底处理并发新建）
 	if s.pool != nil {
 		s.pool.Disconnect(id)
@@ -411,6 +469,8 @@ func (s *Server) testServer(w http.ResponseWriter, r *http.Request) {
 	}
 	// 连接成功即打开全局开关：此后页面上的监控、预检、发布等操作才允许访问远程服务器
 	s.SetConnectionEnabled(true)
+	// 只授权用户刚刚点击连接的这一台；全局开关打开不代表其它服务器也被授权
+	s.AuthorizeServer(srv.ID)
 	writeJSON(w, http.StatusOK, map[string]string{"message": fmt.Sprintf("SSH 连接成功 [%s@%s]！心跳长连接已保持。", srv.User, srv.Host)})
 }
 
@@ -435,6 +495,13 @@ func (s *Server) resumeRelease(w http.ResponseWriter, r *http.Request) {
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if target, err := s.engine.Store.Get(id); err == nil {
+		if app := s.cfg.FindApp(target.App); app != nil {
+			if srv := s.cfg.FindServer(app.ServerID); srv != nil && !s.requireServerConn(w, srv.ID) {
+				return
+			}
+		}
 	}
 	rel, err := s.engine.ResumeRelease(id, req.ImageSummary)
 	if err != nil {
@@ -480,6 +547,11 @@ func (s *Server) disconnectServer(w http.ResponseWriter, r *http.Request) {
 		ServerID string `json:"serverId"`
 	}
 	_ = readJSON(r, &req)
+	if req.ServerID == "" || req.ServerID == "all" {
+		s.SetConnectionEnabled(false)
+	} else {
+		s.RevokeServer(req.ServerID)
+	}
 	n := 0
 	if s.pool != nil {
 		n = s.pool.Disconnect(req.ServerID)
@@ -502,6 +574,26 @@ func (s *Server) requireConn(w http.ResponseWriter) bool {
 		return true
 	}
 	writeErr(w, http.StatusPreconditionFailed, "尚未连接服务器：请先在页面上点击「连接服务器」")
+	return false
+}
+
+// requireServerConn 在全局开关之外再校验目标服务器是否由用户显式连接过。
+// 连接池允许对已授权服务器自动重连，但绝不允许因为打开过 A 就顺手拨号到 B。
+func (s *Server) requireServerConn(w http.ResponseWriter, serverID string) bool {
+	if !s.requireConn(w) {
+		return false
+	}
+	if s.IsServerAuthorized(serverID) {
+		return true
+	}
+	label := serverID
+	if srv := s.cfg.FindServer(serverID); srv != nil {
+		label = fmt.Sprintf("%s (%s)", srv.Name, srv.Host)
+	}
+	if label == "" {
+		label = "目标服务器"
+	}
+	writeErr(w, http.StatusPreconditionFailed, fmt.Sprintf("服务器 %s 尚未连接：请先在「服务器与目录配置」中选择该服务器并点击「连接」", label))
 	return false
 }
 
@@ -528,9 +620,10 @@ func (s *Server) activeConnections(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"active":  keys,
-		"servers": details,
-		"count":   len(keys),
+		"active":     keys,
+		"authorized": s.AuthorizedServerIDs(),
+		"servers":    details,
+		"count":      len(keys),
 	})
 }
 
@@ -761,6 +854,9 @@ func (s *Server) containerStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "应用未绑定有效的 SSH 服务器")
 		return
 	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	out := map[string]any{"appId": app.ID, "deployMode": app.DeployMode}
 	if app.DeployMode != config.DeployModeDocker || strings.TrimSpace(app.DockerContainer) == "" {
 		writeJSON(w, http.StatusOK, out)
@@ -865,6 +961,9 @@ func (s *Server) listImages(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 	images, listErr := dockerops.List(ctx, s.run, srv, app.Image)
@@ -918,6 +1017,9 @@ func (s *Server) deleteImages(w http.ResponseWriter, r *http.Request) {
 	}
 	app, srv, ok := s.resolveAppServer(w, req.AppID)
 	if !ok {
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
 		return
 	}
 	// 重新核对当前状态：页面上的标记可能已过期（期间有人发过版、起了容器）
@@ -1054,6 +1156,14 @@ func (s *Server) currentVersion(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "应用不存在")
 		return
 	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, "应用未绑定有效的 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	v, err := s.engine.CurrentVersion(ctx, app)
@@ -1083,6 +1193,14 @@ func (s *Server) precheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "应用不存在")
 		return
 	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, "应用未绑定有效的 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
@@ -1106,6 +1224,9 @@ func (s *Server) getNamespaces(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "未指定或找不到 SSH 服务器")
 		return
 	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -1126,6 +1247,9 @@ func (s *Server) getPods(w http.ResponseWriter, r *http.Request) {
 	srv := s.cfg.FindServer(serverId)
 	if srv == nil {
 		writeErr(w, http.StatusBadRequest, "未指定或找不到 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
 		return
 	}
 	// 空命名空间由 k8s 层默认填充为 default；"*" 表示查看全部命名空间（前端「全部命名空间」选项）
@@ -1159,6 +1283,9 @@ func (s *Server) getPodLogs(w http.ResponseWriter, r *http.Request) {
 	srv := s.cfg.FindServer(serverId)
 	if srv == nil {
 		writeErr(w, http.StatusBadRequest, "未指定或找不到 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
 		return
 	}
 	if ns != "" && !checkK8sName(w, "命名空间", ns) {
@@ -1197,6 +1324,9 @@ func (s *Server) restartDeployment(w http.ResponseWriter, r *http.Request) {
 	srv := s.cfg.FindServer(req.ServerID)
 	if srv == nil {
 		writeErr(w, http.StatusBadRequest, "未指定或找不到 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
 		return
 	}
 	if req.Deployment == "" {
@@ -1328,6 +1458,19 @@ func (s *Server) startRelease(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	app := s.cfg.FindApp(req.AppID)
+	if app == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("应用 %s 不存在", req.AppID))
+		return
+	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("未找到服务器配置: %s", app.ServerID))
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	// 如果用户在发布界面直接选定了新的本地产物路径，自动持久化保存到该应用配置中，下次打开自动复用
 	if p := strings.TrimSpace(req.LocalArtifactPath); p != "" {
 		// 产物路径决定将被上传到远程的文件，拒绝包含控制字符的异常输入
@@ -1401,6 +1544,25 @@ func (s *Server) rollbackRelease(w http.ResponseWriter, r *http.Request) {
 		Remark string `json:"remark"`
 	}
 	_ = readJSON(r, &req)
+
+	target, err := s.engine.Store.Get(id)
+	if err != nil {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("未找到对应的发布记录: %v", err))
+		return
+	}
+	app := s.cfg.FindApp(target.App)
+	if app == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("应用 %s 不存在", target.App))
+		return
+	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("未找到服务器配置: %s", app.ServerID))
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 
 	rel, err := s.engine.StartRollback(pipeline.RollbackRequest{
 		ReleaseID: id,

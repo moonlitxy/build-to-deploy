@@ -55,6 +55,19 @@ func (s *Server) restoreYamlBackup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	app := s.cfg.FindApp(req.AppID)
+	if app == nil {
+		writeErr(w, http.StatusBadRequest, "应用不存在")
+		return
+	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, "应用未绑定有效的 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
 	rel, err := s.engine.StartYamlRestore(pipeline.YamlRestoreRequest{
 		AppID:    req.AppID,
 		Name:     req.Name,

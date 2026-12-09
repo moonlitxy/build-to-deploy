@@ -453,6 +453,7 @@ func TestAPIYamlBackupEndpoints(t *testing.T) {
 	kube := k8s.NewClient(e.fake)
 	srv := api.NewServer(e.cfg, e.engine, kube, nil, fstest.MapFS{}).WithRunner(e.fake)
 	srv.SetConnectionEnabled(true)
+	srv.AuthorizeAllServers()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

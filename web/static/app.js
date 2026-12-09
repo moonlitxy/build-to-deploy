@@ -5,11 +5,14 @@ const ic = (name, cls = 'icon') => `<svg class="${cls}" aria-hidden="true"><use 
 const CHUNK_SIZE = 4 * 1024 * 1024;
 const TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const PREFS_KEY = 'btd_user_prefs_v1';
+const SERVER_NOT_CONNECTED_ERROR = '服务器未连接';
 
 const state = {
   apps: [],
   servers: [],
   activeServerIds: [],
+  // 用户显式点击“连接”授权过的服务器；未授权的服务器不允许发起任何远程请求
+  authorizedServerIds: [],
   activeServers: [],
   deployMode: 'upload', // 'upload' | 'local_build'
   localArtifactInfo: null,
@@ -285,6 +288,11 @@ async function refreshContainerStatus(appId) {
     el.innerHTML += ' <span style="color:var(--text-muted)">（未连接服务器，不查询状态）</span>';
     return;
   }
+  const app = state.apps.find((a) => a.id === appId);
+  if (!app || !isServerAuthorized(app.serverId)) {
+    el.innerHTML += ' <span style="color:var(--text-muted)">（目标服务器尚未连接，不查询状态）</span>';
+    return;
+  }
   const res = await api('GET', `/api/deploy-target?appId=${encodeURIComponent(appId)}`);
   if (!res.ok || !res.data || res.data.deployMode !== 'docker') return;
   const st = res.data.status;
@@ -502,7 +510,19 @@ function handleSelectedFile(file) {
 }
 
 // ---------------- 线上当前版本与 Tag 建议 ----------------
+function appBoundToServer(appId, serverId) {
+  if (!appId || !serverId) return false;
+  const app = state.apps.find((a) => a.id === appId);
+  return !!app && app.serverId === serverId;
+}
+
 async function refreshCurrentVersion(appId) {
+  const app = state.apps.find((a) => a.id === appId);
+  if (!app || !isServerAuthorized(app.serverId)) {
+    state.currentVersions[appId] = { tag: '', image: '', error: SERVER_NOT_CONNECTED_ERROR };
+    if ($('deployAppSelect').value === appId) renderCurrentVersion(appId);
+    return;
+  }
   try {
     const res = await api('GET', `/api/apps/${encodeURIComponent(appId)}/current-version`);
     if (res.ok && res.data) {
@@ -542,7 +562,9 @@ function renderCurrentVersion(appId) {
   }
   if (v.error) {
     el.className = 'current-version-line is-muted';
-    el.textContent = `线上当前版本：暂时无法读取（${v.error}）`;
+    el.textContent = v.error === SERVER_NOT_CONNECTED_ERROR
+      ? '线上当前版本：目标服务器尚未连接，请先在配置页点击「连接」'
+      : `线上当前版本：暂时无法读取（${v.error}）`;
     renderTagRelation();
     return;
   }
@@ -919,6 +941,9 @@ async function onStartDeployClick() {
   if (!state.connEnabled) {
     return showToast('尚未连接服务器：请先点击顶部「连接服务器」');
   }
+  if (!app || !isServerAuthorized(app.serverId)) {
+    return showToast(serverConnectHint(app ? app.serverId : ''));
+  }
 
   appendLog(`\n[本地] 准备发布应用: ${appId}, Tag: ${tag} (${isLocalBuild ? '本地一键编译并上传' : '直接上传已有产物'})`);
   appendLog('[本地] 正在向服务器执行版本预检 (Precheck)...');
@@ -1139,6 +1164,13 @@ function resetDeployUi() {
 
 async function startDeployPipeline(appId, tag, remark, force, isLocalBuild, useDefaultArtifact, noReuse = false, existingUploadId = '', skipDupCheck = false) {
   state.pendingDuplicate = null;
+  const targetApp = state.apps.find((a) => a.id === appId);
+  if (!targetApp || !isServerAuthorized(targetApp.serverId)) {
+    resetDeployUi();
+    updateStatus('idle', '目标服务器未连接');
+    showToast(serverConnectHint(targetApp ? targetApp.serverId : ''));
+    return;
+  }
   const draft = state.appDrafts && state.appDrafts[appId];
   state.isDeploying = true;
   $('startDeployBtn').disabled = true;
@@ -1494,6 +1526,13 @@ async function loadImages() {
     hint.textContent = '尚未连接服务器：请先点击顶部的「连接服务器」，再刷新镜像列表。';
     return;
   }
+  const app = state.apps.find((a) => a.id === appId);
+  if (!app || !isServerAuthorized(app.serverId)) {
+    hint.textContent = serverConnectHint(app ? app.serverId : '');
+    state.imageMaint = { appId, images: [] };
+    renderImages();
+    return;
+  }
   state.prefs.imageMaintAppId = appId;
   savePrefs();
   hint.textContent = '正在读取服务器上的镜像列表...';
@@ -1554,7 +1593,8 @@ function syncDeleteImagesBtn() {
   const btn = $('deleteImagesBtn');
   if (!btn) return;
   const n = selectedImageRefs().length;
-  btn.disabled = n === 0 || !state.connEnabled;
+  const app = state.apps.find((a) => a.id === state.imageMaint.appId);
+  btn.disabled = n === 0 || !state.connEnabled || !app || !isServerAuthorized(app.serverId);
   btn.textContent = n > 0 ? `删除勾选镜像 (${n})` : '删除勾选镜像';
 }
 
@@ -1689,6 +1729,11 @@ async function loadYamlBackups() {
 }
 
 window.restoreYamlBackup = async function (appId, name, apply) {
+  const app = state.apps.find((a) => a.id === appId);
+  if (!app || !isServerAuthorized(app.serverId)) {
+    showToast(serverConnectHint(app ? app.serverId : ''));
+    return;
+  }
   const tip = apply
     ? '恢复并发布（写回 YAML 后会执行部署命令并等待 Pod 就绪）'
     : '只恢复文件（不会执行 apply，线上保持不变）';
@@ -1730,6 +1775,7 @@ function startPodAutoRefresh() {
   stopPodAutoRefresh();
   podAutoTimer = setInterval(() => {
     if (!state.connEnabled || document.hidden || !$('tab-pods').classList.contains('active')) return;
+    if (!isServerAuthorized($('podServerSelect').value)) return;
     // 正在查看某个 Pod 的日志时不打断弹窗
     const logModal = $('podLogModal');
     if (logModal && !logModal.classList.contains('hidden')) return;
@@ -1744,9 +1790,21 @@ function stopPodAutoRefresh() {
   }
 }
 
+function showPodsServerNotConnected(srvId) {
+  namespaceLoadedFor = '';
+  $('podLoading').classList.add('hidden');
+  $('podNamespaceSelect').innerHTML = '<option value="">服务器未连接</option>';
+  $('podsTableBody').innerHTML = `<tr><td colspan="10" class="td-empty">${escapeHtml(serverConnectHint(srvId))}</td></tr>`;
+  $('podAutoHint').textContent = '服务器未连接';
+}
+
 // 拉取命名空间列表并回填下拉，保持当前选中的命名空间（不存在时回退到上次记住的 / 第一个）
 async function loadNamespaceOptions(srvId, keep) {
   const sel = $('podNamespaceSelect');
+  if (!isServerAuthorized(srvId)) {
+    sel.innerHTML = '<option value="">服务器未连接</option>';
+    return;
+  }
   const res = await api('GET', `/api/k8s/namespaces?serverId=${encodeURIComponent(srvId)}`);
   if (!res.ok || !Array.isArray(res.data)) {
     sel.innerHTML = `<option value="${escapeHtml(ALL_NS)}">全部命名空间</option><option value="default">default</option>`;
@@ -1764,6 +1822,11 @@ async function loadNamespaceOptions(srvId, keep) {
 async function loadNamespacesAndPods(reloadNamespaces = true) {
   const srvId = $('podServerSelect').value;
   if (!srvId) return;
+  if (!isServerAuthorized(srvId)) {
+    showPodsServerNotConnected(srvId);
+    return;
+  }
+  $('podAutoHint').textContent = '状态自动刷新中';
 
   if (reloadNamespaces || namespaceLoadedFor !== srvId) {
     $('podLoading').classList.remove('hidden');
@@ -1784,6 +1847,11 @@ async function refreshPodsManually() {
   $('podLoading').classList.remove('hidden');
   try {
     const srvId = $('podServerSelect').value;
+    if (!isServerAuthorized(srvId)) {
+      showPodsServerNotConnected(srvId);
+      showToast(serverConnectHint(srvId));
+      return;
+    }
     if (srvId && namespaceLoadedFor !== srvId) {
       await loadNamespaceOptions(srvId, $('podNamespaceSelect').value);
       namespaceLoadedFor = srvId;
@@ -1801,6 +1869,10 @@ async function loadPods(silent = false) {
   const srvId = $('podServerSelect').value;
   const ns = $('podNamespaceSelect').value || 'default';
   if (!srvId || podFetching) return;
+  if (!isServerAuthorized(srvId)) {
+    if (!silent) showPodsServerNotConnected(srvId);
+    return;
+  }
   // 记录当前命名空间，切换服务器自动回退到第一个时也能被记住（「全部命名空间」不入偏好）
   if (ns !== ALL_NS && state.prefs.podNamespace !== ns) {
     state.prefs.podNamespace = ns;
@@ -1899,6 +1971,10 @@ function setPodLogBusy(busy) {
 window.viewPodLog = async function (podName, containerName) {
   const srvId = $('podServerSelect').value;
   const ns = $('podNamespaceSelect').value;
+  if (!isServerAuthorized(srvId)) {
+    showToast(serverConnectHint(srvId));
+    return;
+  }
   currentViewingPod = podName;
 
   const podObj = currentPods.find((p) => p.name === podName);
@@ -1942,6 +2018,12 @@ window.viewPodLog = async function (podName, containerName) {
 };
 
 async function fetchPodLogContent(srvId, ns, podName, containerName, isAuto) {
+  if (!isServerAuthorized(srvId)) {
+    if (!isAuto) {
+      $('podLogContent').innerHTML = `<span class="log-err">${escapeHtml(serverConnectHint(srvId))}</span>`;
+    }
+    return;
+  }
   if (!isAuto) setPodLogBusy(true);
   try {
     const res = await api('GET', `/api/k8s/pod-logs?serverId=${encodeURIComponent(srvId)}&namespace=${encodeURIComponent(ns)}&pod=${encodeURIComponent(podName)}&container=${encodeURIComponent(containerName)}&tail=200`);
@@ -2003,6 +2085,10 @@ $('closePodLogBtn').addEventListener('click', () => {
 window.restartPodDeployment = async function (podName) {
   const srvId = $('podServerSelect').value;
   const ns = $('podNamespaceSelect').value;
+  if (!isServerAuthorized(srvId)) {
+    showToast(serverConnectHint(srvId));
+    return;
+  }
 
   // 推断 Deployment 名称：优先匹配应用配置，必须带 "-" 边界，
   // 否则 deployment "order" 会误匹配 pod "order-service-xxx"，重启到别的服务
@@ -2042,6 +2128,16 @@ window.restartPodDeployment = async function (podName) {
 
 // ---------------- 服务器管理 (长连接池保持) ----------------
 // 配置页只展示"当前选中的服务器"：下拉选择服务器，其余服务器暂不显示，页面不再堆满连接信息
+
+function isServerAuthorized(serverId) {
+  return !!serverId && state.authorizedServerIds.includes(serverId);
+}
+
+function serverConnectHint(serverId) {
+  const srv = state.servers.find((s) => s.id === serverId);
+  const label = srv ? `${srv.name} (${srv.host})` : '目标服务器';
+  return `${label} 尚未连接：请先在「服务器与目录配置」中选择该服务器并点击「连接」`;
+}
 
 function currentConfigServer() {
   const sel = $('configServerSelect');
@@ -2102,7 +2198,7 @@ function renderServerDetail() {
       <div class="server-detail-item"><span class="sd-label">登录用户</span><code>${escapeHtml(s.user)}</code></div>
       <div class="server-detail-item"><span class="sd-label">认证方式</span><code>${s.authType === 'key' ? '私钥认证' : (s.authType === 'agent' ? 'SSH Agent' : '密码认证')}</code></div>
     </div>
-    <div class="server-detail-tip">首次连接或发布时自动建立 SSH 长连接并保持心跳；已连接状态下可手动断开释放句柄。</div>
+    <div class="server-detail-tip">首次连接时建立 SSH 长连接并保持心跳；发布、监控或恢复前需先连接目标服务器，已连接状态下可手动断开释放句柄。</div>
   `;
   const discBtn = $('configDisconnectBtn');
   if (discBtn) {
@@ -2171,6 +2267,7 @@ async function updateConnStatus() {
   if (res.ok) {
     const count = res.data.count || 0;
     state.activeServerIds = res.data.active || [];
+    state.authorizedServerIds = res.data.authorized || state.activeServerIds.slice();
     state.activeServers = res.data.servers || [];
 
     const dot = $('connStatusDot');
@@ -2223,10 +2320,14 @@ window.testOneServer = async function (srvId) {
   if (res.ok) {
     state.connEnabled = true;
     await updateConnStatus();
-    // 连接建立后补拉当前应用的线上版本
-    state.currentVersions = {};
-    await refreshCurrentVersion($('deployAppSelect').value);
-    maybePrefillTag($('deployAppSelect').value);
+    // 连接建立后补拉当前应用的线上版本；只有当前应用就绑在这台服务器上时才刷新，
+    // 否则 current-version 会访问另一台服务器，替用户把没点“连接”的那台也连上。
+    const appId = $('deployAppSelect').value;
+    if (appBoundToServer(appId, srvId)) {
+      state.currentVersions = {};
+      await refreshCurrentVersion(appId);
+      maybePrefillTag(appId);
+    }
     showToast(res.data.message || '连接测试成功！', 'success');
   } else {
     showToast(`连接失败: ${res.data.error || '未知错误'}`);
@@ -2321,9 +2422,12 @@ async function testServerConnection() {
     // 测试连接成功同样会打开服务端连接开关，同步本地状态
     state.connEnabled = true;
     await updateConnStatus();
-    // 连接建立后补拉当前应用的线上版本
-    state.currentVersions = {};
-    await refreshCurrentVersion($('deployAppSelect').value);
+    // 同样只刷新刚测试的这台服务器上的应用，避免测试 A 时把当前应用所在的 B 也连上
+    const appId = $('deployAppSelect').value;
+    if (appBoundToServer(appId, srv.id)) {
+      state.currentVersions = {};
+      await refreshCurrentVersion(appId);
+    }
     showToast(res.data.message || '连接成功！', 'success');
   } else {
     showToast(`连接失败: ${res.data.error}`);
@@ -2858,6 +2962,12 @@ $('rollbackConfirmBtn').addEventListener('click', async () => {
   const targetTag = pendingRollbackRelease.tag;
   const targetApp = pendingRollbackRelease.app;
   $('rollbackModal').classList.add('hidden');
+
+  const targetAppCfg = state.apps.find((a) => a.id === targetApp);
+  if (!targetAppCfg || !isServerAuthorized(targetAppCfg.serverId)) {
+    showToast(serverConnectHint(targetAppCfg ? targetAppCfg.serverId : ''));
+    return;
+  }
 
   const res = await api('POST', `/api/releases/${targetId}/rollback`, {
     remark: `回滚至历史版本 [${targetTag}]`,
