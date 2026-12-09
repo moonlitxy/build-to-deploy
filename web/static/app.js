@@ -145,29 +145,36 @@ function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
 }
 
+// 浮层提示统一走 appToast。每次直接设置完整 class 字符串：隐藏/显示切换都触发 CSS 过渡，
+// 动画被打断（如弹窗打开期间浏览器对固定元素合成层降级）时也能恢复，不会出现"有消息但完全透明"。
+// 事件监听只绑定一次，避免每次提示都叠加回调。
+let toastBound = false;
 function showToast(message, tone = 'error') {
   const toast = document.getElementById('appToast');
   if (!toast) return;
+  if (!toastBound) {
+    toastBound = true;
+    const hold = () => {
+      if (toast.hideTimer) clearTimeout(toast.hideTimer);
+      toast.classList.add('is-holding');
+    };
+    const release = () => {
+      toast.classList.remove('is-holding');
+      if (toast.hideTimer) clearTimeout(toast.hideTimer);
+      toast.hideTimer = setTimeout(() => {
+        toast.classList.remove('visible');
+      }, 2400);
+    };
+    toast.addEventListener('pointerdown', hold);
+    toast.addEventListener('pointerup', release);
+    toast.addEventListener('pointerleave', () => toast.classList.remove('is-holding'));
+  }
   toast.textContent = message;
   toast.className = `validation-toast visible ${tone === 'success' ? 'is-success' : ''}`;
   if (toast.hideTimer) clearTimeout(toast.hideTimer);
   toast.hideTimer = setTimeout(() => {
     toast.classList.remove('visible');
   }, 4200);
-  toast.addEventListener('pointerdown', () => {
-    if (toast.hideTimer) clearTimeout(toast.hideTimer);
-    toast.classList.add('is-holding');
-  });
-  toast.addEventListener('pointerup', () => {
-    toast.classList.remove('is-holding');
-    if (toast.hideTimer) clearTimeout(toast.hideTimer);
-    toast.hideTimer = setTimeout(() => {
-      toast.classList.remove('visible');
-    }, 2400);
-  });
-  toast.addEventListener('pointerleave', () => {
-    toast.classList.remove('is-holding');
-  });
 }
 
 // ---------------- 初始化 ----------------
