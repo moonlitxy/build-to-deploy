@@ -774,6 +774,8 @@ function setupButtons() {
       savePrefs();
       renderServerPicker();
       renderAppCards();
+      // 顶部状态只显示"当前操作的那台"，切换服务器后立即同步，不必等下一次轮询
+      updateConnStatus();
     });
   }
   if ($('configEditServerBtn')) {
@@ -2177,22 +2179,36 @@ async function updateConnStatus() {
     const discBtn = $('disconnectAllBtn');
 
     if (count > 0) {
-      const names = state.activeServers.map((s) => `${s.name} (${s.host})`).join(', ');
+      // 顶部只显示用户当前操作的那台服务器：可能同时连着多台（连接另一台不会断开前一台），
+      // 但其余服务器的连接只在配置页切换查看，不能在这里混在一起让人分不清操作对象
+      const cur = currentConfigServer();
+      const current = cur && state.activeServerIds.includes(cur.id) ? cur : null;
+      const others = state.activeServers.filter((s) => !current || s.id !== current.id).length;
       if (dot) dot.classList.add('connected');
-      txt.textContent = `SSH 已连接 · ${names || count + ' 台主机'}`;
+      let label;
+      if (current) {
+        label = `${current.name} (${current.host})`;
+        if (others > 0) label += ` · 另 ${others} 台保持连接`;
+      } else {
+        label = `${count} 台主机已连接`;
+      }
+      txt.textContent = `SSH 已连接 · ${label}`;
       txt.className = 'conn-text connected';
+      txt.title = state.activeServers.map((s) => `${s.name} (${s.host})`).join('\n');
       if (connBtn) connBtn.classList.add('hidden');
       if (discBtn) discBtn.classList.remove('hidden');
     } else if (state.connEnabled) {
       if (dot) dot.classList.remove('connected');
       txt.textContent = 'SSH 已开启 · 当前无长连接';
       txt.className = 'conn-text';
+      txt.title = 'SSH 长连接状态：服务启动后不会自动连接服务器';
       if (connBtn) connBtn.classList.remove('hidden');
       if (discBtn) discBtn.classList.remove('hidden');
     } else {
       if (dot) dot.classList.remove('connected');
       txt.textContent = 'SSH 未连接';
       txt.className = 'conn-text';
+      txt.title = 'SSH 长连接状态：服务启动后不会自动连接服务器';
       if (connBtn) connBtn.classList.remove('hidden');
       if (discBtn) discBtn.classList.add('hidden');
     }
