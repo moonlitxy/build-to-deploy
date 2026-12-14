@@ -22,9 +22,9 @@ func SplitImagePrefixForTest(line string) (prefix, value, suffix string, ok bool
 	return splitImagePrefix(line)
 }
 
-// ValidateArtifactForTest 包装 validateArtifact
+// ValidateArtifactForTest 包装 validateArtifact；测试直接按路径推断文件名
 func ValidateArtifactForTest(w io.Writer, appType, path string) error {
-	return validateArtifact(w, appType, path)
+	return validateArtifact(w, appType, filepath.Base(path), path)
 }
 
 // FirstNForTest 包装 firstN

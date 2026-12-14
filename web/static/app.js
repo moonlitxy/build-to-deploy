@@ -843,6 +843,7 @@ function setupButtons() {
   });
   $('saveAppBtn').addEventListener('click', saveApp);
   if ($('editAppDeployMode')) $('editAppDeployMode').addEventListener('change', toggleDockerConfigBox);
+  if ($('editAppType')) $('editAppType').addEventListener('change', toggleWebDistDir);
   if ($('editAppDockerContainer')) {
     $('editAppDockerContainer').addEventListener('input', (e) => {
       e.target.dataset.manual = '1';
@@ -1463,8 +1464,28 @@ function appendLog(line) {
 }
 
 // 日志语法高亮染色 (解决字体全白看不清问题)
+// pipelineMessageLevel 判断发布流水线自己产生的进度消息属于哪个级别：
+// 只有真正出错才是 err；[警告]、⚠ 开头是 warn；✔ 与"成功"只是普通完成，用正常色。
+// 返回空字符串表示"不是流水线消息"，交给下面的日志高亮规则处理。
+function pipelineMessageLevel(esc) {
+  if (/^\[(错误|失败)\]/.test(esc) || /^❗/.test(esc)) return 'err';
+  if (/^\[警告\]/.test(esc) || /^⚠/.test(esc)) return 'warn';
+  if (/^✔/.test(esc) || /^\[成功\]/.test(esc)) return 'ok';
+  if (/^\[(提示|信息|跳过)\]/.test(esc)) return 'info';
+  return '';
+}
+
 function colorizeLine(line) {
   const esc = escapeHtml(line);
+  // 流水线进度消息（✔ 完成、[警告] 等）整行按级别上色；POD 日志里出现 ✔/成功 属于普通输出，不上色
+  const level = pipelineMessageLevel(esc);
+  if (level === 'ok') return `<span class="log-line">${esc}</span>`;
+  if (level === 'info') return `<span class="log-line log-info-line">${esc}</span>`;
+  return `<span class="log-line">${colorizeLogBody(esc)}</span>`;
+}
+
+// 返回行内高亮片段（不含 log-line 外壳），流水线日志与 Pod 日志正文共用
+function colorizeLogBody(esc) {
   if (esc.startsWith('==&gt;') || esc.startsWith('==>')) {
     return `<span class="log-stage">${esc}</span>`;
   }
@@ -1477,22 +1498,72 @@ function colorizeLine(line) {
   if (esc.startsWith('[警告]') || esc.startsWith('⚠️')) {
     return `<span class="log-warn">${esc}</span>`;
   }
-  if (esc.startsWith('✔') || esc.includes('成功')) {
-    return `<span class="log-ok">${esc}</span>`;
-  }
 
-  let colored = esc;
-  colored = colored.replace(/^(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/, '<span class="log-ts">$1</span>');
-  colored = colored.replace(/\b(INFO|Info)\b/g, '<span class="log-info">$1</span>');
-  colored = colored.replace(/\b(WARN|WARNING|Warn|Warning)\b/g, '<span class="log-warn">$1</span>');
-  colored = colored.replace(/\b(ERROR|FATAL|Error|Fatal|Exception|CrashLoopBackOff|Failed)\b/g, '<span class="log-err">$1</span>');
-  colored = colored.replace(/\b(DEBUG|Debug)\b/g, '<span class="log-debug">$1</span>');
-  return `<span class="log-line">${colored}</span>`;
+  // 其余日志按关键字高亮：日志正文里出现 error / failed 也只标红关键字本身，不让整行变红。
+  // 注意先替换时间戳再标关键字，避免日志里出现 "Debug" 之类字样时命中 HTML 属性。
+  return esc
+    .replace(/^(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/, '<span class="log-ts">$1</span>')
+    .replace(/(?:^|(?<=\s))(INFO|Info)(?=\s|\]|:)/g, '<span class="log-info">$1</span>')
+    .replace(/(?:^|(?<=\s))(WARN|WARNING|Warn|Warning)(?=\s|\]|:)/g, '<span class="log-warn">$1</span>')
+    .replace(/(?:^|(?<=\s))(ERROR|FATAL|Error|Fatal|Exception|CrashLoopBackOff|Failed)(?=\s|\]|:)/g, '<span class="log-err">$1</span>')
+    .replace(/(?:^|(?<=\s))(DEBUG|Debug)(?=\s|\]|:)/g, '<span class="log-debug">$1</span>');
 }
 
 function colorizeLog(rawText) {
   if (!rawText) return '<span class="log-debug">（无日志输出）</span>';
   return rawText.split('\n').map(colorizeLine).join('');
+}
+
+// kubectl --timestamps 输出 RFC3339Nano，时区可能是 Z 或 +08:00；统一按上海时区显示，精确到毫秒
+const POD_LOG_TS_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})(?: (.*))?$/;
+// 多行日志的续行特征：缩进、堆栈帧、Caused by 等。仅靠时间戳相同判断，
+// 会把同一毫秒写出的两条独立日志误合并。
+const POD_LOG_CONT_RE = /^(?:\s|at\s|Caused by:|Suppressed:|\.\.\. \d+ more)/;
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function podLogShanghaiTime(dateStr, timeStr, fraction, zone) {
+  const [y, mo, d] = dateStr.split('-').map(Number);
+  const [h, mi, s] = timeStr.split(':').map(Number);
+  const ms = Number((fraction || '').padEnd(3, '0').slice(0, 3));
+  let offsetMs = 0;
+  if (zone !== 'Z') {
+    const sign = zone[0] === '-' ? -1 : 1;
+    const digits = zone.slice(1).replace(':', '');
+    offsetMs = sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2))) * 60 * 1000;
+  }
+  const epoch = Date.UTC(y, mo - 1, d, h, mi, s, ms) - offsetMs;
+  const dt = new Date(epoch + SHANGHAI_OFFSET_MS);
+  if (Number.isNaN(dt.getTime())) return '';
+  const p = (n, w = 2) => String(n).padStart(w, '0');
+  return `${dt.getUTCFullYear()}-${p(dt.getUTCMonth() + 1)}-${p(dt.getUTCDate())} ${p(dt.getUTCHours())}:${p(dt.getUTCMinutes())}:${p(dt.getUTCSeconds())}.${p(dt.getUTCMilliseconds(), 3)}`;
+}
+
+// Pod 日志专用渲染：时间戳抽到左侧定宽列，正文沿用流水线的关键字高亮。
+// 同一时间戳的连续多行属于同一条日志（如异常堆栈），只在首行显示时间，续行不再重复。
+function colorizePodLog(rawText) {
+  if (!rawText) return '<span class="log-debug">（无日志输出）</span>';
+  let prevTs = '';
+  return rawText.split('\n').map((line) => {
+    const m = line.match(POD_LOG_TS_RE);
+    if (!m) {
+      prevTs = '';
+      return colorizeLine(line);
+    }
+    const label = podLogShanghaiTime(m[1], m[2], m[3], m[4]);
+    if (!label) {
+      prevTs = '';
+      return colorizeLine(line);
+    }
+    const rawTs = `${m[1]}T${m[2]}${m[3] ? '.' + m[3] : ''}${m[4]}`;
+    const bodyRaw = m[5] || '';
+    const isContinuation = rawTs === prevTs && POD_LOG_CONT_RE.test(bodyRaw);
+    prevTs = rawTs;
+    const body = colorizeLogBody(escapeHtml(bodyRaw));
+    if (isContinuation) {
+      return `<span class="log-line pod-log-cont">${body}</span>`;
+    }
+    return `<span class="log-line"><span class="log-ts pod-log-ts">[${label}]</span> ${body}</span>`;
+  }).join('');
 }
 
 function updateStatus(status, text) {
@@ -1997,7 +2068,7 @@ window.viewPodLog = async function (podName, containerName) {
   }
 
   $('podLogTitle').textContent = `Pod 日志: ${podName}`;
-  $('podLogMeta').textContent = '显示最新 200 行日志';
+  $('podLogMeta').textContent = '显示最新 200 行日志 · 时间为上海时区';
   $('podLogContent').innerHTML = '<span class="log-debug">正在获取最新日志...</span>';
   $('podLogModal').classList.remove('hidden');
 
@@ -2035,11 +2106,11 @@ async function fetchPodLogContent(srvId, ns, podName, containerName, isAuto) {
     }
     const raw = res.data.logs || '';
     window._rawPodLog = raw;
-    $('podLogContent').innerHTML = colorizeLog(raw);
+    $('podLogContent').innerHTML = colorizePodLog(raw);
     if (!isAuto) {
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
-      $('podLogMeta').textContent = `显示最新 200 行日志 · 最近刷新 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      $('podLogMeta').textContent = `显示最新 200 行日志 · 时间为上海时区 · 最近刷新 ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
     }
     if ($('autoFollowPodLog').checked) {
       const el = $('podLogContent');
@@ -2565,6 +2636,7 @@ function openAppModal(app) {
   $('editAppId').value = app ? app.id : '';
   $('editAppName').value = app ? app.name : '';
   $('editAppType').value = app ? (app.type || 'jar') : 'jar';
+  $('editAppWebDistDir').value = app ? (app.webDistDir || 'dist') : 'dist';
   $('editAppImage').value = app ? (app.image || '') : '';
   $('editAppImage').dataset.auto = app ? '0' : '1';
   $('editAppLocalProjectDir').value = app ? (app.localProjectDir || '') : '';
@@ -2595,6 +2667,7 @@ function openAppModal(app) {
   $('editAppDockerRunOpts').value = app ? (app.dockerRunOpts || '') : '';
   $('editAppDockerHealthPath').value = app ? (app.dockerHealthPath || '') : '';
   toggleDockerConfigBox();
+  toggleWebDistDir();
 
   // 渲染绑定服务器选项：新建应用默认绑定配置页当前选中的服务器
   const defaultSrv = currentConfigServer();
@@ -2615,6 +2688,25 @@ function syncDockerContainerFromName() {
   const name = ($('editAppName').value || '').trim();
   const dep = ($('editAppDeployment').value || '').trim() || name;
   dc.value = dep;
+}
+
+// 前端静态包专属字段：解压目录只在 type=web 时显示，并同步本地产物路径提示
+function toggleWebDistDir() {
+  const isWeb = $('editAppType').value === 'web';
+  const group = $('webDistDirGroup');
+  if (group) group.classList.toggle('hidden', !isWeb);
+
+  const art = $('editAppLocalArtifactPath');
+  if (art) {
+    art.placeholder = isWeb
+      ? '如: dist.zip 或 web-dist.tar.gz'
+      : '如: target/order-service.jar 或 bin/app';
+  }
+
+  const cmd = $('editAppBuildCmd');
+  if (cmd && isWeb && !cmd.value.trim()) {
+    cmd.value = 'cd {{.BuildDir}} && docker build -t {{.Image}}:{{.Tag}} .';
+  }
 }
 
 // 部署形态切换：只有 Docker 形态才显示容器配置，并同步部署命令模板与默认容器名
@@ -2678,6 +2770,7 @@ async function saveApp() {
     id: $('editAppId').value || name,
     name,
     type: $('editAppType').value,
+    webDistDir: $('editAppType').value === 'web' ? ($('editAppWebDistDir').value.trim() || 'dist') : '',
     serverId: $('editAppServerId').value,
     image: $('editAppImage').value.trim(),
     localProjectDir: $('editAppLocalProjectDir').value.trim(),

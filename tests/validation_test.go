@@ -140,3 +140,38 @@ func TestUpdateLocalArtifactPathUnknownApp(t *testing.T) {
 		t.Fatal("未知应用应该报错")
 	}
 }
+
+// TestValidateAppWebType web 类型与解压目录白名单：目录名会被拼入远程路径
+func TestValidateAppWebType(t *testing.T) {
+	a := validApp()
+	a.Type = config.TypeWeb
+	a.WebDistDir = "dist"
+	if err := config.ValidateApp(a); err != nil {
+		t.Fatalf("合法的 web 配置不应报错: %v", err)
+	}
+	if a.WebDistDirOrDefault() != "dist" {
+		t.Fatalf("WebDistDirOrDefault = %q", a.WebDistDirOrDefault())
+	}
+
+	for _, bad := range []string{"../dist", "a/b", "a b", "a;b", ".", ".."} {
+		a := validApp()
+		a.Type = config.TypeWeb
+		a.WebDistDir = bad
+		if err := config.ValidateApp(a); err == nil {
+			t.Errorf("解压目录 %q 应该报错", bad)
+		}
+	}
+
+	a = validApp()
+	a.Type = "node"
+	if err := config.ValidateApp(a); err == nil || !strings.Contains(err.Error(), "产物类型") {
+		t.Fatalf("未知类型应报错, 实际: %v", err)
+	}
+
+	// 空类型视同 jar，保持旧配置兼容
+	a = validApp()
+	a.Type = ""
+	if err := config.ValidateApp(a); err != nil {
+		t.Fatalf("空类型不应报错: %v", err)
+	}
+}

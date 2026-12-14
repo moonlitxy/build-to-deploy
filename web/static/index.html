@@ -126,7 +126,7 @@
             <input type="file" id="fileInput" hidden>
             <div class="drop-icon"><svg class="icon"><use href="#i-upload"/></svg></div>
             <div id="dropText" class="drop-title">点击选择 或 将编译好的产物拖拽至此处</div>
-            <div class="drop-desc">支持 Jar 包、Linux Go ELF 二进制包 · 自动校验魔数与 SHA256</div>
+            <div class="drop-desc">支持 Jar 包、Linux Go ELF 二进制、前端 zip / tar.gz 压缩包 · 自动校验魔数与 SHA256</div>
           </div>
         </div>
 
@@ -590,6 +590,7 @@
             <option value="jar">Java (jar)</option>
             <option value="go">Go 二进制 (Linux ELF)</option>
             <option value="binary">通用可执行二进制</option>
+            <option value="web">前端静态包 (zip / tar.gz)</option>
           </select>
         </div>
         <div class="form-group flex-1">
@@ -666,6 +667,11 @@
             <input type="text" id="editAppK8sYamlFile" placeholder="如: order-service.yaml">
             <div class="hint">发布时系统会自动修改该 YAML 文件中的 image 为新版本并持久化保存</div>
           </div>
+        </div>
+        <div class="form-group hidden" id="webDistDirGroup" style="margin-bottom:0;">
+          <label>前端解压目录 (WebDistDir，仅前端静态包)</label>
+          <input type="text" id="editAppWebDistDir" placeholder="如: dist 或 web-dist">
+          <div class="hint">压缩包原样解压到 BuildDir/该目录，Dockerfile 里 COPY 同名目录；不同服务可以不同</div>
         </div>
       </div>
 

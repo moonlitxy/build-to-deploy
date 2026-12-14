@@ -67,6 +67,10 @@ type AppConfig struct {
 	// 部署形态：k8s（默认，走 K8s 滚动发布）或 docker（宿主机上以单个容器运行，不依赖 K8s）
 	DeployMode string `yaml:"deployMode" json:"deployMode"`
 
+	// WebDistDir web 类型的解压目录名（相对于 BuildDir），默认 dist。
+	// 压缩包原样解压到这里，用户 Dockerfile 用 COPY <WebDistDir> ... 引用。
+	WebDistDir string `yaml:"webDistDir" json:"webDistDir"`
+
 	// Docker 容器部署配置（deployMode=docker 时生效）
 	DockerContainer  string `yaml:"dockerContainer" json:"dockerContainer"`   // 容器名，如 shuili-mxpt-manager
 	DockerPort       string `yaml:"dockerPort" json:"dockerPort"`             // 端口映射，如 31530:8081
@@ -81,6 +85,9 @@ const (
 	DeployModeK8s    = "k8s"
 	DeployModeDocker = "docker"
 )
+
+// TypeWeb 前端静态压缩包类型
+const TypeWeb = "web"
 
 var (
 	// DockerNameRe 容器名：与 docker 的容器名规则一致
@@ -130,6 +137,8 @@ var (
 	// RemotePathRe 远程绝对路径：只允许常见安全字符。
 	// 同时接受 Windows 盘符路径（C:/...），便于在 Windows 本机测试与本地目录映射场景复用同一套校验。
 	RemotePathRe = regexp.MustCompile(`^(/[A-Za-z0-9._~/-]*|[A-Za-z]:/[A-Za-z0-9._~/-]*)$`)
+	// WebDistDirRe 前端解压目录：只允许构建目录下的单层目录名
+	WebDistDirRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	// K8sYamlFileRe K8s YAML 文件名：不得包含目录分隔符或 ..
 	K8sYamlFileRe = regexp.MustCompile(`^[A-Za-z0-9._-]+\.ya?ml$`)
 	// k8sNameRe K8s 资源名（RFC 1123 label）
@@ -140,6 +149,15 @@ var (
 func ValidateApp(a *AppConfig) error {
 	if !IDRe.MatchString(a.ID) {
 		return fmt.Errorf("应用 ID 只能包含字母、数字、. _ -，且以字母或数字开头 (当前: %q)", a.ID)
+	}
+	switch a.Type {
+	case "", "jar", "go", "binary", TypeWeb:
+	default:
+		return fmt.Errorf("产物类型只能是 jar、go、binary 或 web (当前: %q)", a.Type)
+	}
+	if a.WebDistDir == "." || a.WebDistDir == ".." ||
+		(a.WebDistDir != "" && !WebDistDirRe.MatchString(a.WebDistDir)) {
+		return fmt.Errorf("前端解压目录只能是构建目录下的单层目录名，只允许字母、数字、. _ - (当前: %q)", a.WebDistDir)
 	}
 	if a.Namespace != "" && !k8sNameRe.MatchString(a.Namespace) {
 		return fmt.Errorf("命名空间不合法 (当前: %q)", a.Namespace)
@@ -288,6 +306,11 @@ func (c *Config) normalize() {
 func normalizeApp(app *AppConfig) {
 	if app == nil {
 		return
+	}
+	// 空 type 保持原样：旧配置未写 type 时，产物名沿用 templates.ArtifactName("") 的 "app"，
+	// 若在这里补成 "jar" 会改为 "app.jar"，静默破坏用户 Dockerfile 的 COPY app。
+	if app.Type == TypeWeb && strings.TrimSpace(app.WebDistDir) == "" {
+		app.WebDistDir = "dist"
 	}
 	if app.ID == "" {
 		app.ID = app.Name
@@ -892,6 +915,14 @@ func (a *AppConfig) WithOverrides(buildDir, buildCmd string) *AppConfig {
 		cp.BuildCmd = c
 	}
 	return &cp
+}
+
+// WebDistDirOrDefault 返回前端解压目录；未配置时使用 dist。
+func (a *AppConfig) WebDistDirOrDefault() string {
+	if a == nil || strings.TrimSpace(a.WebDistDir) == "" {
+		return "dist"
+	}
+	return a.WebDistDir
 }
 
 // ResolveLocalProjectDir 返回展开 ~ 后的本地项目目录路径

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -27,6 +28,7 @@ import (
 	"build-to-deploy/internal/store"
 	"build-to-deploy/internal/templates"
 	"build-to-deploy/internal/upload"
+	"build-to-deploy/internal/webbundle"
 )
 
 type Engine struct {
@@ -1156,7 +1158,7 @@ func (r *pipelineRunner) run() error {
 
 	// 1. 校验产物并计算构建输入指纹（产物内容 + 构建上下文）：与历史版本相同即"换了 Tag 的同一个镜像"
 	if err := r.stage("validate", func(w io.Writer) error {
-		if err := validateArtifact(w, r.app.Type, r.artifact); err != nil {
+		if err := validateArtifact(w, r.app.Type, r.rel.FileName, r.artifact); err != nil {
 			return err
 		}
 		spec := r.buildSpec(w)
@@ -1219,8 +1221,19 @@ func (r *pipelineRunner) run() error {
 		}
 	}
 
-	// 3. 准备构建上下文（将产物从 ArtifactDir 拷贝到 BuildDir）
+	// 3. 准备构建上下文（将产物拷贝或解压至 BuildDir）
 	if err := r.stage("sync", func(w io.Writer) error {
+		if r.app.Type == config.TypeWeb {
+			distName := r.app.WebDistDirOrDefault()
+			distDir := path.Join(r.app.BuildDir, distName)
+			cmd, err := webbundle.ExtractCommand(remoteArtifactPath, r.app.BuildDir, distName)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "解压前端压缩包: %s -> %s\n", remoteArtifactPath, distDir)
+			fmt.Fprintf(w, "$ %s\n", cmd)
+			return r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w)
+		}
 		targetName := templates.ArtifactName(r.app.Type)
 		syncCmd := fmt.Sprintf("mkdir -p %s && cp -f %s %s/%s", shellQuote(r.app.BuildDir), shellQuote(remoteArtifactPath), shellQuote(r.app.BuildDir), shellQuote(targetName))
 		// go 二进制补齐可执行权限，避免用户 Dockerfile 只写 COPY 时镜像内无法启动
@@ -2216,7 +2229,8 @@ func validateK8sTarget(app *config.AppConfig) error {
 	return config.ValidateApp(app)
 }
 
-func validateArtifact(w io.Writer, appType, path string) error {
+// validateArtifact 校验产物内容；fileName 只用于 web 压缩包的扩展名判断（分片上传的临时文件是 .part）
+func validateArtifact(w io.Writer, appType, fileName, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("无法读取产物文件: %w", err)
@@ -2234,6 +2248,12 @@ func validateArtifact(w io.Writer, appType, path string) error {
 			return errors.New("不是合法的 jar 文件（ZIP 魔数不匹配）")
 		}
 		fmt.Fprintln(w, "✔ jar 文件校验通过")
+	case config.TypeWeb:
+		kind, count, err := webbundle.ValidateNamed(fileName, path)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "✔ 前端压缩包校验通过（%s，共 %d 个成员）\n", kind, count)
 	case "go", "binary":
 		if string(head) != "\x7fELF" {
 			return errors.New("不是合法的 Linux ELF 二进制可执行文件 (请用 GOOS=linux GOARCH=amd64 编译)")

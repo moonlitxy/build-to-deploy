@@ -4,6 +4,7 @@ import (
 	"build-to-deploy/internal/config"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"build-to-deploy/internal/sshpool"
@@ -226,5 +227,32 @@ func TestConfigWithOverridesAndExpandHome(t *testing.T) {
 	home := homeDir()
 	if config.ExpandHome("~/a") != filepath.Join(home, "a") || config.ExpandHome("~") != home || config.ExpandHome("/abs") != "/abs" {
 		t.Fatal("ExpandHome 不正确")
+	}
+}
+
+// TestConfigEmptyTypeKept 未写 type 的旧配置保持空类型：产物名仍是 app，不能被改成 app.jar
+func TestConfigEmptyTypeKept(t *testing.T) {
+	cfg, err := config.Load(writeCfg(t, strings.Replace(sampleCfg, `    type: "jar"`+"\n", "", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := cfg.FindApp("a1")
+	if app.Type != "" {
+		t.Fatalf("空 type 应保持原样，实际: %q", app.Type)
+	}
+	if err := config.ValidateApp(app); err != nil {
+		t.Fatalf("空 type 应通过校验: %v", err)
+	}
+}
+
+// TestConfigNormalizeWebDistDir web 类型未填解压目录时默认 dist
+func TestConfigNormalizeWebDistDir(t *testing.T) {
+	cfg, err := config.Load(writeCfg(t, strings.Replace(sampleCfg, `type: "jar"`, `type: "web"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := cfg.FindApp("a1")
+	if app.Type != config.TypeWeb || app.WebDistDir != "dist" {
+		t.Fatalf("web 默认值不正确: type=%q webDistDir=%q", app.Type, app.WebDistDir)
 	}
 }
