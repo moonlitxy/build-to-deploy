@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,6 +32,16 @@ var version = "2.0-local"
 func main() {
 	cfgPath := flag.String("config", "", "配置文件路径 (默认依次探测 configs/config.dev.yaml、configs/config.yaml、config.yaml)")
 	flag.Parse()
+
+	// Go 标准 log 默认以 stderr 输出，IDE 终端会按"错误"给整段标红，正常的启动信息也会变红。
+	// 全部日志统一写到 stdout：正常运行为普通颜色；标准库 log.Fatal 会在 os.Exit 前把错误写 stderr，
+	// 运行时崩溃的输出本来就走 stderr，两者仍会以错误色显示。不过本程序用 log.Fatalf 的地方
+	// 会在退出时丢弃尚未刷出的 stdout，为确保失败原因一定可见，进程没打出任何日志就退出时，
+	// 把原输出补写到 stderr（见 stdoutTailOnError）。
+	origLogWriter := log.Writer()
+	log.SetOutput(os.Stdout)
+	errOut := stdoutTailOnError(origLogWriter)
+	defer errOut.flush()
 
 	targetCfg := *cfgPath
 	if targetCfg == "" {
@@ -148,6 +161,41 @@ func main() {
 
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
+	}
+}
+
+// stdoutTailOnError 包装标准 log 的原始输出（stderr）：日志改写到 stdout 后，log.Fatal 写入 stderr
+// 的错误可能因 os.Exit 丢掉 stdout 未刷出的部分，进程退出时若还没有任何尾随输出，就把最近一行补写到
+// stderr；正常情况下 deferred flush 看到 stdout 已有输出，不会再重复打印。
+func stdoutTailOnError(fallback io.Writer) *tailOnError {
+	return &tailOnError{fallback: fallback}
+}
+
+type tailOnError struct {
+	fallback io.Writer
+	mu       sync.Mutex
+	tail     []byte
+}
+
+func (t *tailOnError) Write(p []byte) (int, error) {
+	n, err := os.Stdout.Write(p)
+	t.mu.Lock()
+	// 只需保留到最后一整行，不随运行时间增长；超过上限时丢最早的半行
+	t.tail = append(t.tail, p[:n]...)
+	if i := bytes.LastIndexByte(t.tail, '\n'); i >= 0 {
+		t.tail = append([]byte(nil), t.tail[i+1:]...)
+	} else if len(t.tail) > 4096 {
+		t.tail = t.tail[len(t.tail)-4096:]
+	}
+	t.mu.Unlock()
+	return n, err
+}
+
+func (t *tailOnError) flush() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.tail) > 0 {
+		_, _ = t.fallback.Write(t.tail)
 	}
 }
 

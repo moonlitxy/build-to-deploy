@@ -131,7 +131,7 @@ func TestK8sRealPathsWithFakeRunner(t *testing.T) {
 	if logs, err := c.GetPodLogs(ctx, srv, "shuili", "p1", "c1", 99999); err != nil || logs != "log line" {
 		t.Fatalf("日志 = %q %v", logs, err)
 	}
-	if cmd := f.cmds[len(f.cmds)-1]; !strings.Contains(cmd, "maxTailLines") && !strings.Contains(cmd, "--tail=4000") || !strings.Contains(cmd, "-c 'c1'") {
+	if cmd := f.cmds[len(f.cmds)-1]; !strings.Contains(cmd, "maxTailLines") && !strings.Contains(cmd, "--tail=4000") || !strings.Contains(cmd, "-c 'c1'") || !strings.Contains(cmd, "--timestamps") {
 		t.Fatalf("日志命令不正确: %s", cmd)
 	}
 

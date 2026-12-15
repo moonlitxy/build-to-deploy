@@ -1439,7 +1439,8 @@ input[type="checkbox"] {
   color: #bf5af2;
   font-weight: 700;
 }
-.log-ok { color: #30d158; font-weight: 700; }
+/* 流水线"完成"消息用正常文字色：完成是常态，只有错误/警告才需要醒目 */
+.log-line.log-info-line { color: #d1d1d6; }
 
 /* =========================================================
    表格 / Pod 页
@@ -2113,6 +2114,13 @@ input[type="checkbox"] {
   border-radius: 12px;
   font-size: 12.5px;
   line-height: 1.65;
+}
+
+/* Pod 日志时间戳：左侧定宽列，正文从同一列开始，便于对齐阅读 */
+.pod-log-pre .pod-log-ts {
+  display: inline-block;
+  min-width: 25ch;
+  color: #8e8e93;
 }
 
 .log-modal-tools {

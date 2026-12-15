@@ -191,7 +191,7 @@ func (c *Client) GetPodLogs(ctx context.Context, srv *sshpool.ServerConfig, name
 			return "", err
 		}
 	}
-	cmd := fmt.Sprintf("kubectl logs -n %s %s --tail=%d", sshpool.ShellQuote(namespace), sshpool.ShellQuote(pod), tailLines)
+	cmd := fmt.Sprintf("kubectl logs -n %s %s --tail=%d --timestamps", sshpool.ShellQuote(namespace), sshpool.ShellQuote(pod), tailLines)
 	if container != "" {
 		cmd += " -c " + sshpool.ShellQuote(container)
 	}
