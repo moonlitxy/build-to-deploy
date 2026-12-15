@@ -75,6 +75,11 @@ func ReadSFTPForTest(fs FS, remote string) (string, error) { return ReadSFTP(fs,
 // WriteSFTPForTest 暴露传输层写入
 func WriteSFTPForTest(fs FS, remote, content string) error { return WriteSFTP(fs, remote, content) }
 
+// DownloadSFTPForTest 暴露传输层下载
+func DownloadSFTPForTest(fs FS, remote, local string) error {
+	return DownloadSFTP(fs, remote, local)
+}
+
 // UploadFileForTest 走池上传（验证取连接与错误透传）
 func UploadFileForTest(p *Pool, cfg *ServerConfig, local, remote string, fn func(int64, int64)) error {
 	return p.UploadFile(context.Background(), cfg, local, remote, fn)
@@ -83,6 +88,11 @@ func UploadFileForTest(p *Pool, cfg *ServerConfig, local, remote string, fn func
 // ReadRemoteFileForTest 走池读取
 func ReadRemoteFileForTest(p *Pool, cfg *ServerConfig, remote string) (string, error) {
 	return p.ReadRemoteFile(cfg, remote)
+}
+
+// DownloadFileForTest 走池下载
+func DownloadFileForTest(p *Pool, cfg *ServerConfig, remote, local string) error {
+	return p.DownloadFile(cfg, remote, local)
 }
 
 // WriteRemoteFileForTest 走池写入

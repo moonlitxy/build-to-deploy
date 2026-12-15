@@ -101,6 +101,11 @@ func UpdateRemoteYamlForTest(r *RunnerLike, w io.Writer, image string) error {
 	return r.updateRemoteK8sYamlImage(w, image)
 }
 
+// BackupExistingArtifactForTest 包装 backupExistingRemoteArtifact
+func BackupExistingArtifactForTest(r *RunnerLike, w io.Writer, remotePath string) error {
+	return r.backupExistingRemoteArtifact(w, remotePath)
+}
+
 // SetKeepSameImageForTest 设置"用户已确认的镜像摘要"
 func (r *RunnerLike) SetKeepSameImageForTest(sum string) { r.keepSameImage = sum }
 

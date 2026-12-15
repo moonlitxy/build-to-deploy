@@ -56,7 +56,8 @@ func (f *fakeRunner) WriteRemoteFile(*sshpool.ServerConfig, string, string) erro
 func (f *fakeRunner) UploadFile(context.Context, *sshpool.ServerConfig, string, string, func(int64, int64)) error {
 	return nil
 }
-func (f *fakeRunner) MarkSimulated(*sshpool.ServerConfig) {}
+func (f *fakeRunner) DownloadFile(*sshpool.ServerConfig, string, string) error { return nil }
+func (f *fakeRunner) MarkSimulated(*sshpool.ServerConfig)                      {}
 
 // newTestServer 构建一个全部走真实执行分支、远程由假 SSH 接管的完整接口层
 func newTestServer(t *testing.T) (*api.Server, *config.Config, *fakeRunner, string) {

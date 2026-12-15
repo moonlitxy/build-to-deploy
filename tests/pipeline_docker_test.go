@@ -90,6 +90,16 @@ func (f *fakeSSH) UploadFile(ctx context.Context, srv *sshpool.ServerConfig, loc
 	return nil
 }
 
+func (f *fakeSSH) DownloadFile(srv *sshpool.ServerConfig, remotePath, localPath string) error {
+	f.mu.Lock()
+	content := f.files[remotePath]
+	f.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(localPath, []byte(content), 0o600)
+}
+
 func (f *fakeSSH) MarkSimulated(srv *sshpool.ServerConfig) {}
 
 func (f *fakeSSH) commands() []string {

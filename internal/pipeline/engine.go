@@ -1035,14 +1035,16 @@ func (r *pipelineRunner) updateRemoteK8sYamlImage(w io.Writer, targetImage strin
 		return fmt.Errorf("在远程 YAML 文件 (%s) 中未找到可替换的 image: 字段", yamlPath)
 	}
 
-	// 先落备份再改远程文件：备份失败直接中止，绝不出现"线上已改、本地没底"的情况
-	if _, err := r.saveYamlSnapshot(w, rawYaml, yamlPath, targetImage, ""); err != nil {
+	// 先落本地快照（按开关）并把远程旧 YAML 重命名备份，再写新内容：任何一步失败都中止
+	backupPath, mode, err := r.backupRemoteYaml(r.ctx, w, rawYaml, yamlPath, targetImage, "")
+	if err != nil {
 		return err
 	}
 
 	if err := r.engine.SSH.WriteRemoteFile(r.srv, yamlPath, updatedYaml); err != nil {
-		return fmt.Errorf("写回远程 YAML 文件 (%s) 失败: %w", yamlPath, err)
+		return fmt.Errorf("写回远程 YAML 文件 (%s) 失败（旧文件已备份至 %s）: %w", yamlPath, backupPath, err)
 	}
+	r.restoreRemoteFileMode(r.ctx, w, yamlPath, mode)
 
 	fmt.Fprintf(w, "✔ 已将远程 YAML 文件 [%s] 中的镜像版本持久化修改为: %s\n", yamlPath, targetImage)
 	return nil
@@ -1200,6 +1202,10 @@ func (r *pipelineRunner) run() error {
 	// 2. 上传到服务器产物目录
 	remoteArtifactPath := fmt.Sprintf("%s/%s", r.app.ArtifactDir, r.rel.FileName)
 	if err := r.stage("upload", func(w io.Writer) error {
+		// 同名旧产物必须先备份（服务器端强制重命名，按开关另存本地副本），再上传新产物
+		if err := r.backupExistingRemoteArtifact(w, remoteArtifactPath); err != nil {
+			return err
+		}
 		fmt.Fprintf(w, "正在通过 SFTP 上传到远程服务器: %s ...\n", remoteArtifactPath)
 		return r.engine.SSH.UploadFile(r.ctx, r.srv, r.artifact, remoteArtifactPath, func(up, total int64) {
 			pct := float64(up) / float64(total) * 100

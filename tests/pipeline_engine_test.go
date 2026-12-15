@@ -28,14 +28,17 @@ var (
 
 // scriptedRunner 按命令关键字返回预设输出，并记录执行过的命令
 type scriptedRunner struct {
-	mu      sync.Mutex
-	cmds    []string
-	rules   []scriptRule
-	first   []scriptRule
-	runErr  error
-	execErr error
-	files   map[string]string
-	uploads int
+	mu        sync.Mutex
+	cmds      []string
+	rules     []scriptRule
+	first     []scriptRule
+	runErr    error
+	execErr   error
+	files     map[string]string
+	uploads   int
+	existing  map[string]bool
+	existsFn  func(string) bool
+	downloads []string
 }
 
 type scriptRule struct {
@@ -56,6 +59,17 @@ func (s *scriptedRunner) ExecuteOutput(ctx context.Context, srv *sshpool.ServerC
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cmds = append(s.cmds, cmd)
+	// 远程文件存在性检查（if [ -e '<path>' ]）按注入的 existing/existsFn 返回 1/0
+	if strings.HasPrefix(cmd, "if [ -e '") {
+		rest := strings.TrimPrefix(cmd, "if [ -e '")
+		if i := strings.Index(rest, "' ]; then"); i >= 0 {
+			p := rest[:i]
+			if (s.existsFn != nil && s.existsFn(p)) || s.existing[p] {
+				return "1\n", nil
+			}
+			return "0\n", nil
+		}
+	}
 	// 规则按添加顺序命中；"docker image inspect" 也出现在 "kubectl ... | xargs -r docker image inspect" 里，
 	// 因此更具体的 *First 规则优先，其余仍按顺序
 	for _, r := range s.first {
@@ -87,12 +101,28 @@ func (s *scriptedRunner) WriteRemoteFile(srv *sshpool.ServerConfig, p, content s
 func (s *scriptedRunner) UploadFile(ctx context.Context, srv *sshpool.ServerConfig, local, remote string, fn func(int64, int64)) error {
 	s.mu.Lock()
 	s.uploads++
+	s.cmds = append(s.cmds, "sftp-upload "+remote)
 	s.mu.Unlock()
 	if fn != nil {
 		fn(0, 2097152)
 		fn(2097152, 2097152)
 	}
 	return nil
+}
+
+func (s *scriptedRunner) DownloadFile(srv *sshpool.ServerConfig, remote, local string) error {
+	s.mu.Lock()
+	s.cmds = append(s.cmds, "sftp-download "+remote+" "+local)
+	s.downloads = append(s.downloads, local)
+	content := ""
+	if s.files != nil {
+		content = s.files[remote]
+	}
+	s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(local, []byte(content), 0o600)
 }
 func (s *scriptedRunner) MarkSimulated(*sshpool.ServerConfig) {}
 

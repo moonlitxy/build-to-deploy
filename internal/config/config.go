@@ -71,6 +71,10 @@ type AppConfig struct {
 	// 压缩包原样解压到这里，用户 Dockerfile 用 COPY <WebDistDir> ... 引用。
 	WebDistDir string `yaml:"webDistDir" json:"webDistDir"`
 
+	// LocalBackup 覆盖服务器同名旧产物 / 改写远程 YAML 前，是否同时在本机保存一份旧文件备份。
+	// nil（旧配置未写）视为开启；服务器端的重命名备份始终执行，不受此开关影响。
+	LocalBackup *bool `yaml:"localBackup,omitempty" json:"localBackup,omitempty"`
+
 	// Docker 容器部署配置（deployMode=docker 时生效）
 	DockerContainer  string `yaml:"dockerContainer" json:"dockerContainer"`   // 容器名，如 shuili-mxpt-manager
 	DockerPort       string `yaml:"dockerPort" json:"dockerPort"`             // 端口映射，如 31530:8081
@@ -923,6 +927,11 @@ func (a *AppConfig) WebDistDirOrDefault() string {
 		return "dist"
 	}
 	return a.WebDistDir
+}
+
+// LocalBackupEnabled 返回是否同时在本地保存旧文件备份；未配置时默认开启。
+func (a *AppConfig) LocalBackupEnabled() bool {
+	return a == nil || a.LocalBackup == nil || *a.LocalBackup
 }
 
 // ResolveLocalProjectDir 返回展开 ~ 后的本地项目目录路径

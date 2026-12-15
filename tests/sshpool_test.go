@@ -283,7 +283,7 @@ func TestSSHPoolFileMethodsViaPool(t *testing.T) {
 	local := filepath.Join(t.TempDir(), "a.jar")
 	os.WriteFile(local, []byte("data"), 0o644)
 
-	// SFTP 不可用：三个方法都应返回"初始化 SFTP 失败"，命令类用法不受影响
+	// SFTP 不可用：四个文件方法都应返回"初始化 SFTP 失败"，命令类用法不受影响
 	noSFTP := sshpool.NewPool()
 	defer noSFTP.Disconnect("all")
 	noSFTP.SetDial(func(*sshpool.ServerConfig) (*ssh.Client, error) { return master, nil })
@@ -298,6 +298,9 @@ func TestSSHPoolFileMethodsViaPool(t *testing.T) {
 	if err := sshpool.WriteRemoteFileForTest(noSFTP, cfg, "/r/a", "x"); err == nil {
 		t.Fatal("写入应报错")
 	}
+	if err := sshpool.DownloadFileForTest(noSFTP, cfg, "/r/a", filepath.Join(t.TempDir(), "x")); err == nil || !strings.Contains(err.Error(), "sftp disabled") {
+		t.Fatalf("下载 = %v", err)
+	}
 
 	// 拨号失败：错误透传
 	down := sshpool.NewPool()
@@ -311,5 +314,44 @@ func TestSSHPoolFileMethodsViaPool(t *testing.T) {
 	}
 	if err := sshpool.WriteRemoteFileForTest(down, cfg, "/r/a", "x"); err == nil {
 		t.Fatal("拨号失败应报错")
+	}
+	if err := sshpool.DownloadFileForTest(down, cfg, "/r/a", filepath.Join(t.TempDir(), "x")); err == nil {
+		t.Fatal("拨号失败应报错")
+	}
+}
+
+// 传输层：下载远程文件到本地（用于旧文件本机备份）
+func TestSSHPoolDownloadSFTP(t *testing.T) {
+	root := t.TempDir()
+	fs := &localFS{root: root}
+	if err := os.MkdirAll(filepath.Join(root, "remote"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "remote", "a.jar"), []byte("old-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(t.TempDir(), "nested", "a.jar.bak-1")
+	if err := sshpool.DownloadSFTPForTest(fs, "/remote/a.jar", local); err != nil {
+		t.Fatalf("下载失败: %v", err)
+	}
+	if got, _ := os.ReadFile(local); string(got) != "old-bytes" {
+		t.Fatalf("下载内容 = %q", got)
+	}
+	if _, err := os.Stat(local + ".tmp"); !os.IsNotExist(err) {
+		t.Fatal("下载完成后应清理临时文件")
+	}
+	if err := sshpool.DownloadSFTPForTest(fs, "/remote/missing", filepath.Join(t.TempDir(), "x")); err == nil {
+		t.Fatal("远端文件不存在应报错")
+	}
+	if err := sshpool.DownloadSFTPForTest(&localFS{root: root, failOpen: true}, "/remote/a.jar", filepath.Join(t.TempDir(), "x")); err == nil {
+		t.Fatal("打开远程文件失败应报错")
+	}
+	// 本地目标父路径是普通文件：创建目录失败
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sshpool.DownloadSFTPForTest(fs, "/remote/a.jar", filepath.Join(blocker, "x")); err == nil {
+		t.Fatal("创建本地目录失败应报错")
 	}
 }

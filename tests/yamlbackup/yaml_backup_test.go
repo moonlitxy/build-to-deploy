@@ -93,6 +93,16 @@ func (f *fakeSSH) UploadFile(ctx context.Context, srv *sshpool.ServerConfig, loc
 	return nil
 }
 
+func (f *fakeSSH) DownloadFile(srv *sshpool.ServerConfig, remote, local string) error {
+	f.mu.Lock()
+	content := f.files[remote]
+	f.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(local, []byte(content), 0o600)
+}
+
 func (f *fakeSSH) file(p string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

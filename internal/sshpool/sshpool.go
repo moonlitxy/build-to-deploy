@@ -649,6 +649,50 @@ func ReadSFTP(sftpCli FS, remotePath string) (string, error) {
 	return string(b), nil
 }
 
+// DownloadFile 通过 SFTP 从远程服务器下载文件到本地（用于覆盖旧文件前保存一份本机备份）。
+func (p *Pool) DownloadFile(cfg *ServerConfig, remotePath string, localPath string) error {
+	sftpCli, err := p.sftpOnly(cfg)
+	if err != nil {
+		return err
+	}
+	return DownloadSFTP(sftpFSAdapter{c: sftpCli}, remotePath, localPath)
+}
+
+// DownloadSFTP 把远程文件下载到本地路径：先写 .tmp 再重命名，避免中途断开留下半截文件
+func DownloadSFTP(sftpCli FS, remotePath string, localPath string) error {
+	remotePath = filepath.ToSlash(remotePath)
+	rf, err := sftpCli.Open(remotePath)
+	if err != nil {
+		return fmt.Errorf("打开远程文件 %s 失败: %w", remotePath, err)
+	}
+	defer rf.Close()
+
+	if dir := filepath.Dir(localPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("创建本地目录 %s 失败: %w", dir, err)
+		}
+	}
+	tmpPath := localPath + ".tmp"
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return fmt.Errorf("创建本地文件 %s 失败: %w", tmpPath, err)
+	}
+	if _, err := io.Copy(f, rf); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("下载远程文件 %s 失败: %w", remotePath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("关闭本地文件 %s 失败: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("保存本地文件 %s 失败: %w", localPath, err)
+	}
+	return nil
+}
+
 // WriteRemoteFile 通过 SFTP 将修改后的文本内容写回远程服务器文件。
 // 先写临时文件再重命名，避免写入中途断开导致原文件被截断。
 func (p *Pool) WriteRemoteFile(cfg *ServerConfig, remotePath string, content string) error {

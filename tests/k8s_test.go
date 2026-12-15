@@ -177,3 +177,4 @@ func (f *fakeR) WriteRemoteFile(*sshpool.ServerConfig, string, string) error  { 
 func (f *fakeR) UploadFile(context.Context, *sshpool.ServerConfig, string, string, func(int64, int64)) error {
 	return nil
 }
+func (f *fakeR) DownloadFile(*sshpool.ServerConfig, string, string) error { return nil }

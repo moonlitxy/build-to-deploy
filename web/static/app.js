@@ -2637,6 +2637,7 @@ function openAppModal(app) {
   $('editAppName').value = app ? app.name : '';
   $('editAppType').value = app ? (app.type || 'jar') : 'jar';
   $('editAppWebDistDir').value = app ? (app.webDistDir || 'dist') : 'dist';
+  $('editAppLocalBackup').checked = app ? app.localBackup !== false : true;
   $('editAppImage').value = app ? (app.image || '') : '';
   $('editAppImage').dataset.auto = app ? '0' : '1';
   $('editAppLocalProjectDir').value = app ? (app.localProjectDir || '') : '';
@@ -2771,6 +2772,7 @@ async function saveApp() {
     name,
     type: $('editAppType').value,
     webDistDir: $('editAppType').value === 'web' ? ($('editAppWebDistDir').value.trim() || 'dist') : '',
+    localBackup: $('editAppLocalBackup').checked,
     serverId: $('editAppServerId').value,
     image: $('editAppImage').value.trim(),
     localProjectDir: $('editAppLocalProjectDir').value.trim(),

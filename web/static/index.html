@@ -673,6 +673,13 @@
           <input type="text" id="editAppWebDistDir" placeholder="如: dist 或 web-dist">
           <div class="hint">压缩包原样解压到 BuildDir/该目录，Dockerfile 里 COPY 同名目录；不同服务可以不同</div>
         </div>
+        <div class="form-group" style="margin-bottom:0;margin-top:12px;">
+          <label style="display:flex;align-items:center;gap:8px;font-weight:500;cursor:pointer;">
+            <input type="checkbox" id="editAppLocalBackup" checked>
+            同时在本机保存一份旧文件备份
+          </label>
+          <div class="hint">服务器端始终会把同名旧产物 / 旧 YAML 重命名为 .bak-时间戳 备份；勾选后还会把旧文件额外保存到本机备份目录（产物 artifact-backups，YAML 为 yamlBackupDir）</div>
+        </div>
       </div>
 
       <!-- 命令自定义模板 -->

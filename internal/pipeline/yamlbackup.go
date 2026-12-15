@@ -453,12 +453,14 @@ func (r *pipelineRunner) restoreYaml(w io.Writer, yamlPath, content string, appl
 	if err != nil {
 		return "", fmt.Errorf("读取当前远程 YAML 文件 (%s) 失败: %w", yamlPath, err)
 	}
-	if _, err := r.saveYamlSnapshot(w, current, yamlPath, firstYamlImage(current), "pre-restore"); err != nil {
+	backupPath, mode, err := r.backupRemoteYaml(r.ctx, w, current, yamlPath, firstYamlImage(current), "pre-restore")
+	if err != nil {
 		return "", err
 	}
 	if err := r.engine.SSH.WriteRemoteFile(r.srv, yamlPath, content); err != nil {
-		return "", fmt.Errorf("写回远程 YAML 文件 (%s) 失败: %w", yamlPath, err)
+		return "", fmt.Errorf("写回远程 YAML 文件 (%s) 失败（旧文件已备份至 %s）: %w", yamlPath, backupPath, err)
 	}
+	r.restoreRemoteFileMode(r.ctx, w, yamlPath, mode)
 	fmt.Fprintln(w, "✔ 已写回备份中的 YAML 内容")
 	if !apply {
 		return current, nil
@@ -478,10 +480,23 @@ func (r *pipelineRunner) restoreYaml(w io.Writer, yamlPath, content string, appl
 func (r *pipelineRunner) revertRestoredYaml(previous, yamlPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	// 回退写回前也备份当前远程文件；这是失败补救路径，备份失败只告警，不阻塞写回
+	var restoreMode string
+	if cur, err := r.engine.SSH.ReadRemoteFile(r.srv, yamlPath); err == nil {
+		_, mode, berr := r.backupRemoteYaml(ctx, r.hub, cur, yamlPath, firstYamlImage(cur), "pre-revert")
+		if berr != nil {
+			r.hub.Logf("[警告] 回退前备份远程 YAML 失败: " + berr.Error())
+		} else {
+			restoreMode = mode
+		}
+	} else {
+		r.hub.Logf("[警告] 读取待回退的远程 YAML 失败，跳过备份: " + err.Error())
+	}
 	if err := r.engine.SSH.WriteRemoteFile(r.srv, yamlPath, previous); err != nil {
 		r.hub.Logf("[错误] 恢复前的 YAML 文件写回失败: " + err.Error())
 		return
 	}
+	r.restoreRemoteFileMode(ctx, r.hub, yamlPath, restoreMode)
 	ns := r.app.Namespace
 	if ns == "" {
 		ns = "default"

@@ -15,4 +15,5 @@ type Runner interface {
 	ReadRemoteFile(srv *sshpool.ServerConfig, path string) (string, error)
 	WriteRemoteFile(srv *sshpool.ServerConfig, path, content string) error
 	UploadFile(ctx context.Context, srv *sshpool.ServerConfig, localPath, remotePath string, progressFn func(uploaded, total int64)) error
+	DownloadFile(srv *sshpool.ServerConfig, remotePath, localPath string) error
 }

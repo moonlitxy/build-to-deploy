@@ -37,6 +37,9 @@ apps:
     buildDir: "/data/docker-build/order-service"     # 该服务构建镜像的独立目录 (含各自 Dockerfile)
     k8sYamlDir: "/data/k8s-yaml"                     # 多个服务共用的 K8s YAML 目录
     k8sYamlFile: "order-service.yaml"                # 该服务独立的 YAML 配置文件名
+    # 覆盖服务器同名旧产物 / 改写远程 YAML 前是否同时在本机保存旧文件备份（默认 true）；
+    # 服务器端始终会把旧文件重命名为 <原文件名>.bak-时间戳 备份，不受此开关影响
+    # localBackup: true
 
     # 2. 独立镜像名与动态 Tag 构建部署命令模板
     image: "harbor.example.com/app/order-service"
