@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -233,5 +234,33 @@ func (m *Manager) Cleanup(ttl time.Duration) {
 			m.forget(id, u)
 		}
 		u.mu.Unlock()
+	}
+	m.cleanupOrphans(ttl)
+}
+
+// cleanupOrphans 清理服务重启后遗留在磁盘、但已不在内存任务表中的 .part 文件。
+// 只处理超过 ttl 的普通文件，避免误删正在创建或仍可续传的任务。
+func (m *Manager) cleanupOrphans(ttl time.Duration) {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".part") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= ttl {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".part")
+		m.mu.Lock()
+		_, active := m.m[id]
+		m.mu.Unlock()
+		if active {
+			continue
+		}
+		_ = os.Remove(filepath.Join(m.dir, e.Name()))
 	}
 }

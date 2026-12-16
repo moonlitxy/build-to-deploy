@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -72,7 +73,7 @@ type AppConfig struct {
 	WebDistDir string `yaml:"webDistDir" json:"webDistDir"`
 
 	// LocalBackup 覆盖服务器同名旧产物 / 改写远程 YAML 前，是否同时在本机保存一份旧文件备份。
-	// nil（旧配置未写）视为开启；服务器端的重命名备份始终执行，不受此开关影响。
+	// nil（旧配置未写）视为开启；服务器端的备份始终执行，不受此开关影响。
 	LocalBackup *bool `yaml:"localBackup,omitempty" json:"localBackup,omitempty"`
 
 	// Docker 容器部署配置（deployMode=docker 时生效）
@@ -214,6 +215,9 @@ func ValidateApp(a *AppConfig) error {
 }
 
 func Load(path string) (*Config, error) {
+	if err := secureConfigFilePermissions(path); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -231,6 +235,26 @@ func Load(path string) (*Config, error) {
 	cfg.path = path
 	cfg.normalize()
 	return cfg, nil
+}
+
+func secureConfigFilePermissions(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode().Perm()&0o077 == 0 {
+		return nil
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("配置文件包含 SSH 凭据，当前权限 %04o 过宽且无法收紧为 0600: %w", info.Mode().Perm(), err)
+	}
+	return nil
 }
 
 func Default() *Config {

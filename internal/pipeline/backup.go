@@ -56,8 +56,8 @@ func (r *pipelineRunner) renameRemoteToBackup(ctx context.Context, w io.Writer, 
 	return backupPath, nil
 }
 
-// backupExistingRemoteArtifact 上传新产物前处理同名旧产物：服务器端强制重命名备份；
-// 开启本地备份时先把旧产物下载到本地 dataDir/artifact-backups/<appId>/ 再重命名。
+// backupExistingRemoteArtifact 上传新产物前处理同名旧产物：服务器端创建备份并保留原文件；
+// 开启本地备份时先把旧产物下载到本地 dataDir/artifact-backups/<appId>/ 再创建服务器端备份。
 func (r *pipelineRunner) backupExistingRemoteArtifact(w io.Writer, remotePath string) error {
 	exists, err := r.remoteFileExists(r.ctx, remotePath)
 	if err != nil {
@@ -83,11 +83,17 @@ func (r *pipelineRunner) backupExistingRemoteArtifact(w io.Writer, remotePath st
 	} else {
 		fmt.Fprintln(w, "本机备份已关闭，跳过下载旧产物副本")
 	}
-	cmd := fmt.Sprintf("mv %s %s", shellQuote(remotePath), shellQuote(backupPath))
+	// 备份期间保留原文件，避免后续上传失败时生产路径缺失；新产物由 SFTP
+	// 先写临时文件再原子替换，替换完成后备份仍保留旧内容。
+	cmd := fmt.Sprintf("if [ -f %s ] && [ ! -L %s ]; then ln %s %s || cp -p %s %s; else cp -p %s %s; fi",
+		shellQuote(remotePath), shellQuote(remotePath),
+		shellQuote(remotePath), shellQuote(backupPath),
+		shellQuote(remotePath), shellQuote(backupPath),
+		shellQuote(remotePath), shellQuote(backupPath))
 	if err := r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w); err != nil {
-		return fmt.Errorf("重命名远程同名旧产物 (%s) 为备份失败: %w", remotePath, err)
+		return fmt.Errorf("备份远程同名旧产物 (%s) 失败: %w", remotePath, err)
 	}
-	fmt.Fprintf(w, "✔ 已将远程同名旧产物重命名备份: %s -> %s\n", remotePath, backupPath)
+	fmt.Fprintf(w, "✔ 已备份远程同名旧产物: %s -> %s\n", remotePath, backupPath)
 	return nil
 }
 

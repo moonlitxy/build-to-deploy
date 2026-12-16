@@ -4,6 +4,7 @@ import (
 	"build-to-deploy/internal/upload"
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +102,41 @@ func TestUploadUploadManagerCleanupAndMissingFile(t *testing.T) {
 	m.Cleanup(time.Millisecond)
 	if _, err := m.Get(old.ID); err == nil {
 		t.Fatal("过期任务应被清理")
+	}
+}
+
+func TestUploadCleanupRemovesOrphanedPartFiles(t *testing.T) {
+	dir := t.TempDir()
+	m, err := upload.NewManager(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOrphan := filepath.Join(dir, "restart-old.part")
+	freshOrphan := filepath.Join(dir, "restart-fresh.part")
+	if err := os.WriteFile(oldOrphan, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(freshOrphan, []byte("fresh"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldOrphan, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	active, err := m.Create("active.jar", 4, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m.Cleanup(time.Hour)
+	if _, err := os.Stat(oldOrphan); !os.IsNotExist(err) {
+		t.Fatalf("重启遗留的过期分片应被清理: %v", err)
+	}
+	if _, err := os.Stat(freshOrphan); err != nil {
+		t.Fatalf("未超过保留时间的遗留分片不应被清理: %v", err)
+	}
+	if _, err := os.Stat(active.Path); err != nil {
+		t.Fatalf("活动上传的分片不应被清理: %v", err)
 	}
 }
 

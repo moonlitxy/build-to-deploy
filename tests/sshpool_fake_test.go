@@ -127,6 +127,68 @@ func TestSSHPoolFakeGetClientReuseAndDialBranches(t *testing.T) {
 	}
 }
 
+func TestSSHPoolFakeConcurrentDialClosesUnusedConnection(t *testing.T) {
+	client1, close1 := newFakeSSHServer(t)
+	t.Cleanup(close1)
+	client2, close2 := newFakeSSHServer(t)
+	t.Cleanup(close2)
+	clients := []*ssh.Client{client1, client2}
+
+	p := sshpool.NewPoolForTest(nil)
+	defer p.Disconnect("all")
+	dialStarted := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var dialIndex int32
+	p.SetDial(func(*sshpool.ServerConfig) (*ssh.Client, error) {
+		dialStarted <- struct{}{}
+		<-release
+		return clients[atomic.AddInt32(&dialIndex, 1)-1], nil
+	})
+	p.SetNewSFTP(func(*ssh.Client) (*sftp.Client, error) { return nil, nil })
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := p.GetClient(fakeCfg)
+			errCh <- err
+		}()
+	}
+	<-dialStarted
+	<-dialStarted
+	close(release)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(p.ActiveKeys()) != 1 {
+		t.Fatalf("池中应只缓存一条连接，实际 %d", len(p.ActiveKeys()))
+	}
+
+	closedCh := make(chan *ssh.Client, 2)
+	for _, client := range clients {
+		go func(c *ssh.Client) {
+			_ = c.Wait()
+			closedCh <- c
+		}(client)
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("并发建连产生的多余连接未被关闭")
+	}
+	select {
+	case <-closedCh:
+		t.Fatal("池中复用的连接不应被关闭")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 func TestSSHPoolFakeGetClientDialErrors(t *testing.T) {
 	p := sshpool.NewPool()
 	defer p.Disconnect("all")

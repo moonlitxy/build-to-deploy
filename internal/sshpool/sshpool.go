@@ -3,6 +3,8 @@ package sshpool
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // ServerConfig SSH 服务器连接配置
@@ -51,7 +54,7 @@ type Pool struct {
 	conns map[string]*cachedConn
 
 	// 下列字段仅在测试中替换：允许不连真机就覆盖连接复用、心跳失效、会话创建失败等分支
-	dial        func(*ServerConfig) (*ssh.Client, error)
+	dial        func(*ServerConfig, string) (*ssh.Client, error)
 	newSFTP     func(*ssh.Client) (*sftp.Client, error)
 	keepalive   func(*ssh.Client) error
 	keepTick    time.Duration
@@ -59,6 +62,9 @@ type Pool struct {
 	heartbeat   func(*Pool, string, *ssh.Client, chan struct{})
 	// cleanupTick 非空时用测试提供的 tick 源驱动清理循环（只在启动清理循环前设置一次）
 	cleanupTick <-chan time.Time
+
+	knownHostsMu   sync.Mutex
+	knownHostsPath string
 }
 
 var GlobalPool = NewPool()
@@ -74,12 +80,35 @@ func NewPool() *Pool {
 // cleanupTick 在构造时确定：后台循环只读取一次，避免测试中途替换 tick 源造成数据竞争。
 func newPool() *Pool {
 	return &Pool{
-		conns:     make(map[string]*cachedConn),
-		dial:      dialSSH,
-		newSFTP:   func(c *ssh.Client) (*sftp.Client, error) { return sftp.NewClient(c) },
-		keepalive: sendKeepalive,
-		keepTick:  25 * time.Second,
+		conns:          make(map[string]*cachedConn),
+		dial:           dialSSH,
+		newSFTP:        func(c *ssh.Client) (*sftp.Client, error) { return sftp.NewClient(c) },
+		keepalive:      sendKeepalive,
+		keepTick:       25 * time.Second,
+		knownHostsPath: defaultKnownHostsPath(),
 	}
+}
+
+// SetKnownHostsPath 设置应用专用的 SSH 主机密钥记录文件。
+// 首次连接记录指纹，后续连接必须与记录一致，避免无提示地信任被替换的服务器。
+func (p *Pool) SetKnownHostsPath(path string) {
+	p.knownHostsMu.Lock()
+	p.knownHostsPath = path
+	p.knownHostsMu.Unlock()
+}
+
+func (p *Pool) getKnownHostsPath() string {
+	p.knownHostsMu.Lock()
+	defer p.knownHostsMu.Unlock()
+	return p.knownHostsPath
+}
+
+func defaultKnownHostsPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".ssh", "build-to-deploy_known_hosts")
 }
 
 // sendKeepalive 默认心跳：向服务器发一个无害的全局请求，能收到回复即认为连接存活
@@ -159,7 +188,7 @@ func (p *Pool) GetClient(cfg *ServerConfig) (*ssh.Client, *sftp.Client, error) {
 		p.mu.Unlock()
 	}
 
-	client, err := p.dial(cfg)
+	client, err := p.dial(cfg, p.getKnownHostsPath())
 	if err != nil {
 		return nil, nil, fmt.Errorf("连接服务器失败 [%s@%s:%d]: %w", cfg.User, cfg.Host, cfg.Port, err)
 	}
@@ -185,7 +214,8 @@ func (p *Pool) GetClient(cfg *ServerConfig) (*ssh.Client, *sftp.Client, error) {
 		old.lastUsed = time.Now()
 		existingClient, existingSFTP := old.sshClient, old.sftpClient
 		p.mu.Unlock()
-		close(stopCh)
+		// 本次新建的连接尚未启动心跳协程，必须主动关闭，否则会永久泄漏。
+		cached.close()
 		return existingClient, existingSFTP, nil
 	}
 	p.conns[key] = cached
@@ -291,7 +321,7 @@ func (p *Pool) ActiveKeys() []string {
 	return keys
 }
 
-func dialSSH(cfg *ServerConfig) (*ssh.Client, error) {
+func dialSSH(cfg *ServerConfig, knownHostsPath string) (*ssh.Client, error) {
 	port := cfg.Port
 	if port <= 0 {
 		port = 22
@@ -362,10 +392,15 @@ func dialSSH(cfg *ServerConfig) (*ssh.Client, error) {
 		return nil, errors.New("未配置有效的 SSH 认证方式（请提供密码、私钥或开启 SSH Agent）")
 	}
 
+	hostKeyCallback, err := newHostKeyCallback(knownHostsPath)
+	if err != nil {
+		return nil, err
+	}
+
 	sshConfig := &ssh.ClientConfig{
 		User:            cfg.User,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 内网/VPN环境
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         10 * time.Second,
 	}
 
@@ -381,14 +416,76 @@ func dialSSH(cfg *ServerConfig) (*ssh.Client, error) {
 	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
+// newHostKeyCallback 使用应用专用的 known_hosts 文件校验主机密钥：
+// 首次连接记录指纹；已有记录必须完全匹配，不匹配直接拒绝连接。
+func newHostKeyCallback(knownHostsPath string) (ssh.HostKeyCallback, error) {
+	knownHostsPath = strings.TrimSpace(knownHostsPath)
+	if knownHostsPath == "" {
+		return nil, errors.New("未配置 SSH 主机密钥记录文件，拒绝建立未校验的连接")
+	}
+
+	var mu sync.Mutex
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if err := os.MkdirAll(filepath.Dir(knownHostsPath), 0o700); err != nil {
+			return fmt.Errorf("创建 SSH 主机密钥记录目录失败: %w", err)
+		}
+
+		check, err := knownhosts.New(knownHostsPath)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("读取 SSH 主机密钥记录失败: %w", err)
+		}
+		if err == nil {
+			err = check(hostname, remote, key)
+			if err == nil {
+				return nil
+			}
+			var keyErr *knownhosts.KeyError
+			if !errors.As(err, &keyErr) {
+				return fmt.Errorf("SSH 主机密钥校验失败 [%s]: %w", hostname, err)
+			}
+			if len(keyErr.Want) > 0 {
+				return fmt.Errorf("SSH 主机密钥校验失败 [%s]: 服务器密钥 %s 与已记录密钥不一致，可能发生中间人攻击",
+					hostname, ssh.FingerprintSHA256(key))
+			}
+		}
+
+		if err := appendKnownHost(knownHostsPath, hostname, key); err != nil {
+			return fmt.Errorf("保存 SSH 主机密钥失败: %w", err)
+		}
+		return nil
+	}, nil
+}
+
+func appendKnownHost(path, hostname string, key ssh.PublicKey) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		data = append(data, '\n')
+	}
+	data = append(data, knownhosts.Line([]string{hostname}, key)...)
+	data = append(data, '\n')
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 // sshOnly 取 SSH 客户端：只支持命令执行的用法（会话、命令）不依赖 SFTP 是否可用，
 // 各服务器上未启用 sftp-server 时不会因此整体不可用
 func (p *Pool) sshOnly(cfg *ServerConfig) (*ssh.Client, error) {
 	client, _, err := p.GetClient(cfg)
 	if err != nil {
-		if client, derr := p.dial(cfg); derr == nil && client != nil {
-			return client, nil
-		}
 		return nil, err
 	}
 	return client, nil
@@ -558,7 +655,8 @@ func (p *Pool) UploadFile(ctx context.Context, cfg *ServerConfig, localPath stri
 	return UploadSFTP(ctx, sftpFSAdapter{c: sftpCli}, localPath, remotePath, progressFn)
 }
 
-// UploadSFTP 把本地文件上传到远程路径（自动建目录、带进度回调、可取消）
+// UploadSFTP 把本地文件上传到远程路径（自动建目录、带进度回调、可取消）。
+// 先写同目录临时文件，完整写入后再原子替换目标，上传中断不会留下半截产物。
 func UploadSFTP(ctx context.Context, sftpCli FS, localPath string, remotePath string, progressFn func(uploaded, total int64)) error {
 	localFile, err := os.Open(localPath)
 	if err != nil {
@@ -581,12 +679,25 @@ func UploadSFTP(ctx context.Context, sftpCli FS, localPath string, remotePath st
 	if err := sftpCli.MkdirAll(remoteDir); err != nil {
 		return fmt.Errorf("创建远程目录 %s 失败: %w", remoteDir, err)
 	}
-
-	remoteFile, err := sftpCli.Create(remotePath)
-	if err != nil {
-		return fmt.Errorf("创建远程文件 %s 失败: %w", remotePath, err)
+	var mode os.FileMode
+	if st, err := sftpCli.Stat(remotePath); err == nil {
+		mode = st.Mode().Perm()
 	}
-	defer remoteFile.Close()
+
+	tmpPath, err := temporaryRemotePath(remotePath)
+	if err != nil {
+		return fmt.Errorf("生成远程临时文件名失败: %w", err)
+	}
+	remoteFile, err := sftpCli.Create(tmpPath)
+	if err != nil {
+		return fmt.Errorf("创建远程临时文件 %s 失败: %w", tmpPath, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = sftpCli.Remove(tmpPath)
+		}
+	}()
 
 	buf := make([]byte, 128*1024) // 128KB 缓冲区提高 SFTP 吞吐
 	var uploaded int64
@@ -594,13 +705,19 @@ func UploadSFTP(ctx context.Context, sftpCli FS, localPath string, remotePath st
 	for {
 		select {
 		case <-ctx.Done():
+			_ = remoteFile.Close()
 			return ctx.Err()
 		default:
 		}
 
 		n, readErr := localFile.Read(buf)
 		if n > 0 {
-			if _, writeErr := remoteFile.Write(buf[:n]); writeErr != nil {
+			written, writeErr := remoteFile.Write(buf[:n])
+			if writeErr != nil || written != n {
+				_ = remoteFile.Close()
+				if writeErr == nil {
+					writeErr = io.ErrShortWrite
+				}
 				return fmt.Errorf("写入远程文件失败: %w", writeErr)
 			}
 			uploaded += int64(n)
@@ -612,10 +729,39 @@ func UploadSFTP(ctx context.Context, sftpCli FS, localPath string, remotePath st
 			break
 		}
 		if readErr != nil {
+			_ = remoteFile.Close()
 			return readErr
 		}
 	}
 
+	if err := remoteFile.Close(); err != nil {
+		return fmt.Errorf("关闭远程临时文件 %s 失败: %w", tmpPath, err)
+	}
+	if mode != 0 {
+		_ = sftpCli.Chmod(tmpPath, mode)
+	}
+	if err := replaceSFTPFile(sftpCli, tmpPath, remotePath); err != nil {
+		return fmt.Errorf("替换远程文件 %s 失败: %w", remotePath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func temporaryRemotePath(remotePath string) (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s.upload-%s.tmp", remotePath, hex.EncodeToString(b)), nil
+}
+
+func replaceSFTPFile(sftpCli FS, tmpPath, remotePath string) error {
+	if err := sftpCli.PosixRename(tmpPath, remotePath); err == nil {
+		return nil
+	}
+	if err := sftpCli.Rename(tmpPath, remotePath); err != nil {
+		return err
+	}
 	return nil
 }
 

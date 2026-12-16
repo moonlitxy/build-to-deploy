@@ -56,7 +56,7 @@ func countFilesWithSuffix(dir, suffix string) int {
 	return n
 }
 
-// 上传同名旧产物：服务器端重命名备份 + 本机默认保存一份旧产物副本，且备份发生在实际上传之前
+// 上传同名旧产物：服务器端保留原文件并创建备份 + 本机默认保存一份旧产物副本，且备份发生在实际上传之前
 func TestUploadBackupExistingArtifact(t *testing.T) {
 	eng, cfg, st, fake, app := newScriptedEnv(t, config.DeployModeK8s)
 	addPassingDeployRules(fake)
@@ -75,22 +75,26 @@ func TestUploadBackupExistingArtifact(t *testing.T) {
 	}
 
 	cmds := fake.snapshot()
-	mvIdx, uploadIdx := -1, -1
+	backupIdx, uploadIdx := -1, -1
 	for i, c := range cmds {
-		if strings.HasPrefix(c, "mv '") && strings.Contains(c, remoteArtifact+".bak-") {
-			mvIdx = i
+		if strings.Contains(c, remoteArtifact+".bak-") && !strings.HasPrefix(c, "sftp-upload ") {
+			backupIdx = i
 		}
 		if strings.HasPrefix(c, "sftp-upload ") && strings.Contains(c, remoteArtifact) {
 			uploadIdx = i
 		}
 	}
-	if mvIdx < 0 {
-		t.Fatalf("应重命名备份同名旧产物:\n%s", strings.Join(cmds, "\n"))
+	if backupIdx < 0 {
+		t.Fatalf("应备份同名旧产物:\n%s", strings.Join(cmds, "\n"))
 	}
-	if uploadIdx < 0 || mvIdx > uploadIdx {
-		t.Fatalf("备份必须先于上传: mvIdx=%d uploadIdx=%d\n%s", mvIdx, uploadIdx, strings.Join(cmds, "\n"))
+	if uploadIdx < 0 || backupIdx > uploadIdx {
+		t.Fatalf("备份必须先于上传: backupIdx=%d uploadIdx=%d\n%s", backupIdx, uploadIdx, strings.Join(cmds, "\n"))
 	}
-	if !strings.Contains(log, "已将远程同名旧产物重命名备份") || !strings.Contains(log, "已保存旧产物本地备份") {
+	if strings.Contains(cmds[backupIdx], "mv '") ||
+		(!strings.Contains(cmds[backupIdx], "ln '") && !strings.Contains(cmds[backupIdx], "cp -p '")) {
+		t.Fatalf("备份必须保留原文件，不能提前移走: %s", cmds[backupIdx])
+	}
+	if !strings.Contains(log, "已备份远程同名旧产物") || !strings.Contains(log, "已保存旧产物本地备份") {
 		t.Fatalf("日志缺少备份记录:\n%s", log)
 	}
 
@@ -125,7 +129,7 @@ func TestUploadBackupCollisionSuffix(t *testing.T) {
 	cmds := fake.snapshot()
 	found := false
 	for _, c := range cmds {
-		if strings.HasPrefix(c, "mv '") && strings.Contains(c, ".bak-") && strings.Contains(c, "-2'") {
+		if strings.Contains(c, remoteArtifact+".bak-") && strings.Contains(c, "-2'") {
 			found = true
 		}
 	}
@@ -146,17 +150,17 @@ func TestUploadBackupLocalDisabled(t *testing.T) {
 	if err := pipeline.BackupExistingArtifactForTest(r, &buf, remoteArtifact); err != nil {
 		t.Fatal(err)
 	}
-	var hasMv, hasDownload bool
+	var hasBackup, hasDownload bool
 	for _, c := range fake.snapshot() {
-		if strings.HasPrefix(c, "mv '") && strings.Contains(c, remoteArtifact+".bak-") {
-			hasMv = true
+		if strings.Contains(c, remoteArtifact+".bak-") && !strings.HasPrefix(c, "sftp-upload ") {
+			hasBackup = true
 		}
 		if strings.HasPrefix(c, "sftp-download ") {
 			hasDownload = true
 		}
 	}
-	if !hasMv {
-		t.Fatalf("关闭本地备份也必须重命名备份服务器旧文件:\n%s", strings.Join(fake.snapshot(), "\n"))
+	if !hasBackup {
+		t.Fatalf("关闭本地备份也必须备份服务器旧文件:\n%s", strings.Join(fake.snapshot(), "\n"))
 	}
 	if hasDownload {
 		t.Fatal("关闭本地备份后不应下载旧产物")

@@ -59,7 +59,14 @@ func (a sftpFSAdapter) Open(p string) (remoteFile, error) {
 }
 
 // DialForTest 包装 dialSSH
-func DialForTest(cfg *ServerConfig) (*ssh.Client, error) { return dialSSH(cfg) }
+func DialForTest(cfg *ServerConfig) (*ssh.Client, error) {
+	return dialSSH(cfg, defaultKnownHostsPath())
+}
+
+// HostKeyCallbackForTest 暴露主机密钥校验回调，便于用临时 known_hosts 文件验证首次记录与密钥变更拒绝。
+func HostKeyCallbackForTest(path string) (ssh.HostKeyCallback, error) {
+	return newHostKeyCallback(path)
+}
 
 // SendKeepaliveForTest 包装 sendKeepalive
 func SendKeepaliveForTest(cli *ssh.Client) error { return sendKeepalive(cli) }
@@ -137,7 +144,9 @@ func (p *Pool) SetLastUsed(key string, t time.Time) {
 func (p *Pool) SweepIdle(idle time.Duration) { p.sweepIdle(idle) }
 
 // SetDial 替换真实拨号
-func (p *Pool) SetDial(fn func(*ServerConfig) (*ssh.Client, error)) { p.dial = fn }
+func (p *Pool) SetDial(fn func(*ServerConfig) (*ssh.Client, error)) {
+	p.dial = func(cfg *ServerConfig, _ string) (*ssh.Client, error) { return fn(cfg) }
+}
 
 // SetKeepalive 替换心跳探测
 func (p *Pool) SetKeepalive(fn func(*ssh.Client) error) { p.keepalive = fn }

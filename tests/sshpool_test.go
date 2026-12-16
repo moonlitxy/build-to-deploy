@@ -3,10 +3,13 @@ package tests
 import (
 	"build-to-deploy/internal/sshpool"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -89,6 +92,44 @@ func TestSSHPoolDialSSHRejectsBadConfig(t *testing.T) {
 	}
 	if time.Since(ctxDone) > 15*time.Second {
 		t.Fatal("拨号超时时间过长")
+	}
+}
+
+func TestSSHPoolHostKeyTrustOnFirstUseAndRejectMismatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "known_hosts")
+	check, err := sshpool.HostKeyCallbackForTest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostname := "127.0.0.1:2222"
+	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2222}
+	newKey := func() ssh.PublicKey {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+
+	first := newKey()
+	if err := check(hostname, remote, first); err != nil {
+		t.Fatalf("首次连接应记录主机密钥: %v", err)
+	}
+	if err := check(hostname, remote, first); err != nil {
+		t.Fatalf("相同主机密钥应通过校验: %v", err)
+	}
+	if err := check(hostname, remote, newKey()); err == nil || !strings.Contains(err.Error(), "不一致") {
+		t.Fatalf("主机密钥变更必须拒绝: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("known_hosts 权限应为 0600: %v, %v", info, err)
+		}
 	}
 }
 
@@ -213,6 +254,14 @@ func TestSSHPoolSFTPTransfer(t *testing.T) {
 	if got, _ := os.ReadFile(root + "/remote/a.jar"); string(got) != "payload" || uploaded != 7 {
 		t.Fatalf("上传内容=%q 进度=%d", got, uploaded)
 	}
+	// 覆盖已有文件时仍走临时文件原子替换，并保留原权限
+	os.Chmod(root+"/remote/a.jar", 0o600)
+	if err := sshpool.UploadSFTPForTest(ctx, fs, local, "/remote/a.jar", nil); err != nil {
+		t.Fatalf("覆盖上传失败: %v", err)
+	}
+	if st, err := os.Stat(root + "/remote/a.jar"); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
+		t.Fatalf("覆盖上传应保留原权限: %v, %v", st, err)
+	}
 
 	// 读取成功
 	if content, err := sshpool.ReadSFTPForTest(fs, "/remote/a.jar"); err != nil || content != "payload" {
@@ -273,6 +322,38 @@ func TestSSHPoolSFTPTransfer(t *testing.T) {
 	}
 	if err := sshpool.WriteSFTPForTest(&localFS{root: t.TempDir(), failPosix: true, failRename: true}, "/r/c", "z"); err == nil {
 		t.Fatal("两种改名都失败应报错")
+	}
+}
+
+func TestSSHPoolUploadFailureKeepsExistingRemoteFile(t *testing.T) {
+	root := t.TempDir()
+	remoteDir := filepath.Join(root, "remote")
+	if err := os.MkdirAll(remoteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(remoteDir, "app.jar")
+	if err := os.WriteFile(target, []byte("old-artifact"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(t.TempDir(), "app.jar")
+	if err := os.WriteFile(local, []byte("new-artifact"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &localFS{root: root, failWrite: true}
+	if err := sshpool.UploadSFTPForTest(context.Background(), fs, local, "/remote/app.jar", nil); err == nil {
+		t.Fatal("写入失败应报错")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "old-artifact" {
+		t.Fatalf("上传失败不得破坏原文件: %q, %v", got, err)
+	}
+	entries, err := os.ReadDir(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "app.jar" {
+		t.Fatalf("上传失败后应清理临时文件，实际: %v", entries)
 	}
 }
 

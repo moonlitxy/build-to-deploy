@@ -4,6 +4,7 @@ import (
 	"build-to-deploy/internal/config"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -72,6 +73,29 @@ func TestConfigLoadNormalizeDefaults(t *testing.T) {
 	// 非法 YAML
 	if _, err := config.Load(writeCfg(t, "server: [unclosed")); err == nil {
 		t.Fatal("非法 YAML 应报错")
+	}
+}
+
+func TestConfigLoadTightensExistingPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不使用 POSIX 权限位")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(sampleCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("加载后应将含凭据配置收紧为 0600，实际 %04o", info.Mode().Perm())
 	}
 }
 

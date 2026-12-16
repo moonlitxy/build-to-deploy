@@ -96,6 +96,7 @@ func main() {
 	if err := os.MkdirAll(cfg.Server.DataDir, 0755); err != nil {
 		log.Fatal(err)
 	}
+	sshpool.GlobalPool.SetKnownHostsPath(filepath.Join(cfg.Server.DataDir, "known_hosts"))
 
 	st, err := store.Open(filepath.Join(cfg.Server.DataDir, "releases.json"))
 	if err != nil {
@@ -114,6 +115,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	ups.Cleanup(24 * time.Hour)
 
 	// 定时清理超过 24 小时未使用完毕的上传任务与临时分片文件，防止磁盘被残留数据占满
 	go func() {
