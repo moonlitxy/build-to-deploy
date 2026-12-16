@@ -334,6 +334,18 @@
         </div>
         <div id="yamlBackupsList"></div>
       </div>
+
+      <!-- 本地产物备份：上传覆盖同名旧产物前保存在本机的旧产物副本 -->
+      <div class="card config-section-card">
+        <div class="card-header">
+          <div>
+            <h3><svg class="icon"><use href="#i-database"/></svg>本地产物备份（上传前旧产物副本）</h3>
+            <p class="config-sub-hint">开启“同时在本机保存一份旧文件备份”后，上传覆盖同名旧产物前会把服务器旧产物下载到本机 dataDir/artifact-backups/&lt;appId&gt;/ 留存（服务器端 .bak-时间戳 备份照常执行）。可在此下载，或手动删除清理释放磁盘空间。</p>
+          </div>
+          <button id="refreshArtifactBackupsBtn" class="btn btn-secondary">刷新</button>
+        </div>
+        <div id="artifactBackupsList"></div>
+      </div>
       <!-- 镜像维护：平台不自动删除镜像，只在这里由用户显式勾选 -->
       <div class="card config-section-card">
         <div class="card-header">

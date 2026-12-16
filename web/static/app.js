@@ -25,6 +25,8 @@ const state = {
   connEnabled: false,
   // 镜像维护页状态：当前选中的应用与其镜像列表
   imageMaint: { appId: '', images: [] },
+  // 本地产物备份列表（/api/config/artifact-backups）
+  artifactBackups: [],
   // 镜像内容重复暂停时的结构化信息（来自 SSE duplicate 事件），供确认弹窗使用
   pendingDuplicate: null,
   // 各应用线上当前版本（按 appId 缓存），来自 /api/apps/{id}/current-version
@@ -166,7 +168,7 @@ function showToast(message, tone = 'error') {
       if (toast.hideTimer) clearTimeout(toast.hideTimer);
       toast.hideTimer = setTimeout(() => {
         toast.classList.remove('visible');
-      }, 2400);
+      }, 1600);
     };
     toast.addEventListener('pointerdown', hold);
     toast.addEventListener('pointerup', release);
@@ -177,7 +179,7 @@ function showToast(message, tone = 'error') {
   if (toast.hideTimer) clearTimeout(toast.hideTimer);
   toast.hideTimer = setTimeout(() => {
     toast.classList.remove('visible');
-  }, 4200);
+  }, 2400);
 }
 
 // ---------------- 初始化 ----------------
@@ -253,6 +255,7 @@ async function refreshConfigs() {
   updatePathPreview({ probeRemote: false });
   await loadAppBackups();
   await loadYamlBackups();
+  await loadArtifactBackups();
 }
 
 function renderAppSelects() {
@@ -831,6 +834,7 @@ function setupButtons() {
   bindServerPasswordToggle();
   if ($('refreshBackupsBtn')) $('refreshBackupsBtn').addEventListener('click', loadAppBackups);
   if ($('refreshYamlBackupsBtn')) $('refreshYamlBackupsBtn').addEventListener('click', loadYamlBackups);
+  if ($('refreshArtifactBackupsBtn')) $('refreshArtifactBackupsBtn').addEventListener('click', loadArtifactBackups);
   $('editServerAuthType').addEventListener('change', (e) => {
     $('pwdGroup').classList.toggle('hidden', e.target.value === 'key');
     $('keyGroup').classList.toggle('hidden', e.target.value !== 'key');
@@ -1830,6 +1834,83 @@ window.restoreYamlBackup = async function (appId, name, apply) {
   $('startDeployBtn').disabled = true;
   listenReleaseEvents(rel.id);
   setTimeout(loadYamlBackups, 1500);
+};
+
+// ---------------- 本地产物备份（上传前旧产物副本） ----------------
+async function loadArtifactBackups() {
+  const box = $('artifactBackupsList');
+  if (!box) return;
+  const res = await api('GET', '/api/config/artifact-backups');
+  if (!res.ok) {
+    box.innerHTML = '<div class="td-empty">本地产物备份列表加载失败</div>';
+    return;
+  }
+  const list = res.data || [];
+  state.artifactBackups = list;
+  if (!list.length) {
+    box.innerHTML = '<div class="td-empty">暂无本地产物备份（上传覆盖同名旧产物且开启本机备份时会自动产生）</div>';
+    return;
+  }
+  // 按应用分组展示
+  const groups = new Map();
+  list.forEach((b) => {
+    const key = b.appId || '-';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(b);
+  });
+  box.innerHTML = Array.from(groups.values()).map((items) => {
+    const head = items[0];
+    const rows = items.map((b) => {
+      const appArg = encodeURIComponent(b.appId || '');
+      const nameArg = encodeURIComponent(b.name || '');
+      const q = `appId=${appArg}&name=${nameArg}`;
+      return `
+      <div class="backup-row artifact-row">
+        <span class="backup-name" title="${escapeHtml(b.name || '')}">${escapeHtml(b.name || '-')}</span>
+        <span class="backup-time">${fmtTime(b.createdAt)}</span>
+        <span class="backup-size">${fmtSize(b.size)}</span>
+        <div class="backup-actions">
+          <a class="btn btn-secondary btn-sm" href="/api/config/artifact-backups/download?${q}" download>下载</a>
+          <button class="btn btn-danger btn-sm" onclick="deleteArtifactBackup(decodeURIComponent('${appArg}'), decodeURIComponent('${nameArg}'))">删除</button>
+        </div>
+      </div>`;
+    }).join('');
+    const appArg = encodeURIComponent(head.appId || '');
+    return `<div class="backup-group">
+      <div class="backup-group-head">
+        <strong>${escapeHtml(head.appName || head.appId || '-')}</strong>
+        <code>${escapeHtml(head.dir || '')}</code>
+        <span class="mini-badge">${items.length} 份备份</span>
+        <button class="btn btn-secondary btn-sm" style="margin-left:auto;" onclick="clearArtifactBackups(decodeURIComponent('${appArg}'))">清空该应用</button>
+      </div>
+      ${rows}
+    </div>`;
+  }).join('');
+}
+
+window.deleteArtifactBackup = async function (appId, name) {
+  if (!confirm(`确定删除本地产物备份吗？删除后无法恢复。\n\n${name}`)) return;
+  const res = await api('POST', '/api/config/artifact-backups/delete', { appId, name });
+  if (!res.ok) {
+    showToast(`删除失败: ${res.data.error || '未知错误'}`);
+    return;
+  }
+  showToast('已删除本地产物备份', 'success');
+  await loadArtifactBackups();
+};
+
+window.clearArtifactBackups = async function (appId) {
+  const app = state.apps.find((a) => a.id === appId);
+  const label = app ? `${app.name} (${appId})` : appId;
+  if (!confirm(`确定清空 ${label} 的全部本地产物备份吗？删除后无法恢复。`)) return;
+  const res = await api('POST', '/api/config/artifact-backups/clear', { appId });
+  if (!res.ok) {
+    showToast(`清空失败: ${res.data.error || '未知错误'}`);
+    return;
+  }
+  const removed = (res.data && res.data.removed) || 0;
+  showToast(`已清理 ${removed} 份本地产物备份`, 'success');
+  await loadArtifactBackups();
 };
 
 // ---------------- K8s Pod 监控 (需求 3) ----------------

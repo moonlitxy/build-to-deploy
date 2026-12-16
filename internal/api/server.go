@@ -179,6 +179,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/config/yaml-backups", s.listYamlBackups)
 	mux.HandleFunc("GET /api/config/yaml-backups/download", s.downloadYamlBackup)
 	mux.HandleFunc("POST /api/config/yaml-backups/restore", s.restoreYamlBackup)
+	// 本地产物备份：上传覆盖同名旧产物前的本机副本，可列表、下载与手动删除清理
+	mux.HandleFunc("GET /api/config/artifact-backups", s.listArtifactBackups)
+	mux.HandleFunc("GET /api/config/artifact-backups/download", s.downloadArtifactBackup)
+	mux.HandleFunc("POST /api/config/artifact-backups/delete", s.deleteArtifactBackup)
+	mux.HandleFunc("POST /api/config/artifact-backups/clear", s.clearArtifactBackups)
 
 	// 预检版本冲突（满足需求 2）
 	mux.HandleFunc("POST /api/precheck", s.precheck)
