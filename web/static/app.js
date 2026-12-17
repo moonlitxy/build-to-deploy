@@ -36,6 +36,8 @@ const state = {
   pendingReleaseParams: null,
   prefs: {
     selectedAppId: '',
+    deployServerId: '',
+    deployAppByServer: {},
     deployModeByApp: {},
     useDefaultArtifactByApp: {},
     lastTagByApp: {},
@@ -52,6 +54,8 @@ function loadPrefs() {
       const parsed = JSON.parse(raw);
       state.prefs = {
         selectedAppId: parsed.selectedAppId || '',
+        deployServerId: parsed.deployServerId || '',
+        deployAppByServer: parsed.deployAppByServer || {},
         deployModeByApp: parsed.deployModeByApp || {},
         useDefaultArtifactByApp: parsed.useDefaultArtifactByApp || {},
         lastTagByApp: parsed.lastTagByApp || {},
@@ -259,15 +263,74 @@ async function refreshConfigs() {
 }
 
 function renderAppSelects() {
-  const prevVal = $('deployAppSelect').value || state.prefs.selectedAppId;
   const opts = state.apps.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(a.type)})</option>`).join('');
-  $('deployAppSelect').innerHTML = opts || '<option value="">暂无应用，请先在配置中添加</option>';
-  if (prevVal && state.apps.some((a) => a.id === prevVal)) {
-    $('deployAppSelect').value = prevVal;
-  }
+  renderDeployAppSelect();
   $('historyAppFilter').innerHTML = '<option value="">全部应用</option>' + opts;
   renderPodSelects();
   renderImageAppSelect();
+}
+
+function connectedServers() {
+  return state.servers.filter((s) => state.activeServerIds.includes(s.id));
+}
+
+function deployServerFilterId() {
+  const connected = connectedServers();
+  if (!connected.length) return '';
+  if (state.prefs.deployServerId && connected.some((s) => s.id === state.prefs.deployServerId)) {
+    return state.prefs.deployServerId;
+  }
+  const appId = $('deployAppSelect') ? $('deployAppSelect').value : state.prefs.selectedAppId;
+  const app = state.apps.find((a) => a.id === appId);
+  if (app && connected.some((s) => s.id === app.serverId)) return app.serverId;
+  return connected[0].id;
+}
+
+function renderDeployServerSwitch() {
+  const box = $('deployServerChips');
+  if (!box) return;
+  const connected = connectedServers();
+  if (!connected.length) {
+    box.innerHTML = '<span class="deploy-server-empty">暂无已连接服务器</span>';
+    return;
+  }
+  const activeId = deployServerFilterId();
+  box.innerHTML = connected.map((s) => `
+    <button type="button" class="deploy-server-chip ${s.id === activeId ? 'active' : ''}" data-server-id="${escapeHtml(s.id)}" aria-pressed="${s.id === activeId}" title="${escapeHtml(s.name)} (${escapeHtml(s.user)}@${escapeHtml(s.host)})">
+      <span class="deploy-server-chip-dot"></span>
+      <span class="deploy-server-chip-name">${escapeHtml(s.name)}</span>
+    </button>
+  `).join('');
+}
+
+function renderDeployAppSelect() {
+  const select = $('deployAppSelect');
+  if (!select) return;
+  const prevVal = select.value || state.prefs.selectedAppId;
+  const serverId = deployServerFilterId();
+  const visibleApps = serverId ? state.apps.filter((a) => a.serverId === serverId) : state.apps;
+  const opts = visibleApps.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${escapeHtml(a.type)})</option>`).join('');
+  select.innerHTML = opts || `<option value="">${serverId ? '该服务器暂无应用' : '暂无应用，请先在配置中添加'}</option>`;
+
+  const savedForServer = serverId && state.prefs.deployAppByServer ? state.prefs.deployAppByServer[serverId] : '';
+  let nextVal = '';
+  if (savedForServer && visibleApps.some((a) => a.id === savedForServer)) {
+    nextVal = savedForServer;
+  } else if (prevVal && visibleApps.some((a) => a.id === prevVal)) {
+    nextVal = prevVal;
+  } else if (visibleApps.length > 0) {
+    nextVal = visibleApps[0].id;
+  }
+  if (nextVal) {
+    select.value = nextVal;
+    state.prefs.selectedAppId = nextVal;
+    if (serverId) {
+      state.prefs.deployAppByServer = state.prefs.deployAppByServer || {};
+      state.prefs.deployAppByServer[serverId] = nextVal;
+    }
+    savePrefs();
+  }
+  renderDeployServerSwitch();
 }
 
 // Pod 页面服务器下拉：Pod 状态由后台定时静默刷新，服务器/命名空间才是筛选条件
@@ -456,12 +519,35 @@ function updateDropZoneVisual() {
   }
 }
 
-$('deployAppSelect').addEventListener('change', () => {
+function handleDeployAppChange() {
   // 切换应用是新的填写场景：允许按新应用的线上版本再次预填建议 Tag
   state.tagTouched = false;
   $('tagInput').value = '';
+  const appId = $('deployAppSelect').value;
+  const app = state.apps.find((a) => a.id === appId);
+  if (app) {
+    state.prefs.selectedAppId = appId;
+    state.prefs.deployAppByServer = state.prefs.deployAppByServer || {};
+    state.prefs.deployAppByServer[app.serverId] = appId;
+    savePrefs();
+  }
   updatePathPreview();
-});
+}
+
+function switchDeployServer(serverId) {
+  if (!isServerConnected(serverId)) {
+    showToast('该服务器尚未连接');
+    return;
+  }
+  if (deployServerFilterId() === serverId) return;
+  state.prefs.deployServerId = serverId;
+  savePrefs();
+  renderDeployAppSelect();
+  handleDeployAppChange();
+  updateConnStatus();
+}
+
+$('deployAppSelect').addEventListener('change', handleDeployAppChange);
 
 // ---------------- 本地文件拖拽与选择 ----------------
 function setupDropZone() {
@@ -855,6 +941,12 @@ function setupButtons() {
   }
   if ($('connectSrvBtn')) {
     $('connectSrvBtn').addEventListener('click', connectCurrentServer);
+  }
+  if ($('deployServerChips')) {
+    $('deployServerChips').addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-server-id]');
+      if (chip) switchDeployServer(chip.dataset.serverId);
+    });
   }
   if ($('refreshImagesBtn')) {
     $('refreshImagesBtn').addEventListener('click', loadImages);
@@ -1574,6 +1666,11 @@ function updateStatus(status, text) {
   const badge = $('currentStatusBadge');
   badge.className = `status-pill status-${status}`;
   badge.textContent = text;
+  const terminalCard = document.querySelector('.terminal-card');
+  const logConsole = $('logConsole');
+  if (terminalCard && logConsole) {
+    terminalCard.classList.toggle('is-idle', status === 'idle' && !logConsole.children.length);
+  }
 }
 
 // ---------------- 配置备份与回滚（按服务） ----------------
@@ -2285,6 +2382,10 @@ function isServerAuthorized(serverId) {
   return !!serverId && state.authorizedServerIds.includes(serverId);
 }
 
+function isServerConnected(serverId) {
+  return !!serverId && state.activeServerIds.includes(serverId);
+}
+
 function serverConnectHint(serverId) {
   const srv = state.servers.find((s) => s.id === serverId);
   const label = srv ? `${srv.name} (${srv.host})` : '目标服务器';
@@ -2418,9 +2519,16 @@ async function updateConnStatus() {
   syncDeleteImagesBtn();
   if (res.ok) {
     const count = res.data.count || 0;
-    state.activeServerIds = res.data.active || [];
+    const prevActiveKey = state.activeServerIds.slice().sort().join(',');
+    const nextActiveIds = res.data.active || [];
+    const activeChanged = prevActiveKey !== nextActiveIds.slice().sort().join(',');
+    state.activeServerIds = nextActiveIds;
     state.authorizedServerIds = res.data.authorized || state.activeServerIds.slice();
     state.activeServers = res.data.servers || [];
+    if (activeChanged) {
+      renderDeployAppSelect();
+      updatePathPreview({ probeRemote: false });
+    }
 
     const dot = $('connStatusDot');
     const txt = $('connStatusText');
@@ -2428,9 +2536,14 @@ async function updateConnStatus() {
     const discBtn = $('disconnectAllBtn');
 
     if (count > 0) {
-      // 顶部只显示用户当前操作的那台服务器：可能同时连着多台（连接另一台不会断开前一台），
-      // 但其余服务器的连接只在配置页切换查看，不能在这里混在一起让人分不清操作对象
-      const cur = currentConfigServer();
+      // 顶部只显示用户当前操作的那台服务器：发布页跟随快捷服务器切换，配置页跟随当前配置项。
+      let cur = null;
+      if ($('tab-deploy') && $('tab-deploy').classList.contains('active')) {
+        const deploySrvId = deployServerFilterId();
+        cur = state.servers.find((s) => s.id === deploySrvId && state.activeServerIds.includes(s.id)) || null;
+      } else {
+        cur = currentConfigServer();
+      }
       const current = cur && state.activeServerIds.includes(cur.id) ? cur : null;
       const others = state.activeServers.filter((s) => !current || s.id !== current.id).length;
       if (dot) dot.classList.add('connected');
@@ -3037,11 +3150,79 @@ function renderHistoryTable(list) {
                 ${ic('undo')} 回滚
               </button>
             ` : ''}
+            ${canDeleteHistoryRecord(r) ? `
+              <button class="btn btn-danger btn-sm" title="删除本地记录和日志，不删除远程产物或镜像" onclick="deleteReleaseHistory('${escapeHtml(r.id)}', '${escapeHtml(r.app)}', '${escapeHtml(r.tag)}')">
+                ${ic('trash')} 删除
+              </button>
+            ` : ''}
           </div>
         </td>
       </tr>
     `;
   }).join('');
+}
+
+function canDeleteHistoryRecord(record) {
+  return record && (record.status === 'failed' || record.status === 'canceled');
+}
+
+window.deleteReleaseHistory = async function (id, app, tag) {
+  if (!confirm(`确定删除发布记录 ${app} [${tag}] 吗？\n只会删除本地记录和日志，不会删除远程产物或镜像。`)) return;
+  const res = await api('DELETE', `/api/releases/${encodeURIComponent(id)}`);
+  if (!res.ok) {
+    showToast(`删除失败: ${res.data.error || res.status}`);
+    return;
+  }
+  showToast(res.data.logWarning || '发布记录已删除', res.data.logWarning ? 'error' : 'success');
+  await loadHistory();
+};
+
+function cleanupHistoryScope() {
+  const appId = $('historyAppFilter').value;
+  if (!appId) return { appId: '', label: '全部应用' };
+  const app = state.apps.find((a) => a.id === appId);
+  return { appId, label: `当前应用：${app ? app.name : appId}` };
+}
+
+function updateCleanupHistoryEstimate() {
+  const scope = cleanupHistoryScope();
+  const days = parseInt($('cleanupHistoryRange').value, 10) || 0;
+  const cutoff = days > 0 ? Date.now() - days * 24 * 60 * 60 * 1000 : 0;
+  const count = rawHistoryList.filter((r) => {
+    if (scope.appId && r.app !== scope.appId) return false;
+    if (cutoff && new Date(r.createdAt).getTime() >= cutoff) return false;
+    return canDeleteHistoryRecord(r);
+  }).length;
+  $('cleanupHistoryScope').textContent = scope.label;
+  $('cleanupHistoryEstimate').textContent = `当前已加载记录中可清理 ${count} 条；后台会清理全部符合条件的历史记录。`;
+}
+
+function openCleanupHistoryModal() {
+  $('cleanupHistoryRange').value = '0';
+  updateCleanupHistoryEstimate();
+  $('cleanupHistoryModal').classList.remove('hidden');
+}
+
+async function confirmCleanupHistory() {
+  const scope = cleanupHistoryScope();
+  const olderThanDays = parseInt($('cleanupHistoryRange').value, 10) || 0;
+  const btn = $('confirmCleanupHistoryBtn');
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '清理中...';
+  const res = await api('POST', '/api/releases/cleanup', { appId: scope.appId, olderThanDays });
+  btn.disabled = false;
+  btn.textContent = original;
+  if (!res.ok) {
+    showToast(`清理失败: ${res.data.error || res.status}`);
+    return;
+  }
+  $('cleanupHistoryModal').classList.add('hidden');
+  const removed = res.data.removed || 0;
+  const skipped = res.data.skipped || 0;
+  const suffix = skipped > 0 ? `，${skipped} 条受保护记录已保留` : '';
+  showToast(`清理完成：删除 ${removed} 条失败/中止记录${suffix}`, 'success');
+  await loadHistory();
 }
 
 window.copyText = function (text) {
@@ -3107,6 +3288,11 @@ $('historyAppFilter').addEventListener('change', loadHistory);
 $('historyStatusFilter').addEventListener('change', filterHistoryList);
 $('historySearchInput').addEventListener('input', filterHistoryList);
 $('refreshHistoryBtn').addEventListener('click', loadHistory);
+$('cleanupHistoryBtn').addEventListener('click', openCleanupHistoryModal);
+$('closeCleanupHistoryBtn').addEventListener('click', () => $('cleanupHistoryModal').classList.add('hidden'));
+$('cancelCleanupHistoryBtn').addEventListener('click', () => $('cleanupHistoryModal').classList.add('hidden'));
+$('cleanupHistoryRange').addEventListener('change', updateCleanupHistoryEstimate);
+$('confirmCleanupHistoryBtn').addEventListener('click', confirmCleanupHistory);
 
 // ---------------- 一键回滚流程交互 (优化项 1) ----------------
 let pendingRollbackRelease = null;

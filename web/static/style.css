@@ -384,8 +384,8 @@ body {
 
 .deploy-grid {
   display: grid;
-  grid-template-columns: minmax(480px, 540px) 1fr;
-  gap: 20px;
+  grid-template-columns: minmax(460px, 520px) 1fr;
+  gap: 18px;
   height: 100%;
   align-items: stretch;
 }
@@ -393,7 +393,7 @@ body {
 .form-card {
   height: 100%;
   min-height: 0;
-  padding: 18px 20px;
+  padding: 16px 18px;
   margin-bottom: 0;
   display: flex;
   flex-direction: column;
@@ -403,10 +403,10 @@ body {
 /* 面板标题固定，滚动表单内容时不再跟着移动 */
 .form-card .card-header {
   position: sticky;
-  top: -18px;
+  top: -16px;
   z-index: 5;
-  margin: -18px -20px 14px;
-  padding: 18px 20px 12px;
+  margin: -16px -18px 12px;
+  padding: 16px 18px 10px;
   background: var(--card-bg);
   border-top-left-radius: var(--radius-card);
   border-top-right-radius: var(--radius-card);
@@ -415,7 +415,7 @@ body {
 .terminal-card {
   height: 100%;
   min-height: 0;
-  padding: 18px 20px;
+  padding: 16px 18px;
   margin-bottom: 0;
   display: flex;
   flex-direction: column;
@@ -423,8 +423,8 @@ body {
 
 .terminal-card .card-header {
   flex-shrink: 0;
-  margin-bottom: 12px;
-  padding-bottom: 10px;
+  margin-bottom: 10px;
+  padding-bottom: 9px;
 }
 
 .pipe-header-left,
@@ -436,14 +436,14 @@ body {
 
 .stages-timeline {
   flex-shrink: 0;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 /* =========================================================
    表单
    ========================================================= */
 .form-group {
-  margin-bottom: 14px;
+  margin-bottom: 11px;
 }
 
 .form-row {
@@ -463,7 +463,7 @@ body {
 
 label {
   display: block;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
   font-size: 13px;
   font-weight: 500;
   color: var(--text-main);
@@ -536,7 +536,7 @@ textarea {
 
 textarea {
   resize: none;
-  min-height: 56px;
+  min-height: 48px;
 }
 
 input::placeholder,
@@ -612,25 +612,116 @@ input[type="checkbox"] {
 }
 
 .form-actions {
-  margin-top: 4px;
+  position: sticky;
+  bottom: -16px;
+  z-index: 6;
+  margin: auto -18px -16px;
+  padding: 14px 18px 16px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, #ffffff 28%);
+}
+
+.deploy-server-group {
+  margin-bottom: 9px;
+}
+
+.deploy-server-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.deploy-server-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.deploy-server-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 1px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.deploy-server-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.deploy-server-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 180px;
+  padding: 4px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 999px;
+  background: #ffffff;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.18s, border-color 0.18s, color 0.18s, box-shadow 0.18s;
+}
+
+.deploy-server-chip:hover {
+  color: var(--text-main);
+  border-color: rgba(0, 0, 0, 0.16);
+  background: #f7f7f9;
+}
+
+.deploy-server-chip.active {
+  color: var(--primary);
+  border-color: rgba(0, 113, 227, 0.24);
+  background: var(--primary-soft);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(0, 113, 227, 0.05);
+}
+
+.deploy-server-chip-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.16);
+}
+
+.deploy-server-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deploy-server-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 /* =========================================================
    目录预览 / 模式切换 / 快捷面板
    ========================================================= */
 .path-preview-box {
-  margin-bottom: 14px;
-  padding: 12px 14px;
+  margin-bottom: 11px;
+  padding: 10px 12px;
   border: 1px solid rgba(0, 0, 0, 0.05);
   border-radius: 12px;
-  background: #f5f5f7;
-  font-size: 13px;
+  background: #f7f7f9;
+  font-size: 12.5px;
 }
 
 .path-item {
   display: flex;
   align-items: baseline;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .path-item:last-child {
@@ -641,23 +732,24 @@ input[type="checkbox"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  width: 104px;
+  width: 96px;
   flex-shrink: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
 }
 
 .p-label .icon {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   color: #8e8e93;
 }
 
 .p-val {
   color: var(--text-main);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 1.4;
   word-break: break-all;
 }
 
@@ -671,7 +763,7 @@ input[type="checkbox"] {
   grid-template-columns: 1fr 1fr;
   gap: 2px;
   padding: 3px;
-  border-radius: 12px;
+  border-radius: 11px;
   background: rgba(0, 0, 0, 0.05);
 }
 
@@ -680,7 +772,7 @@ input[type="checkbox"] {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  padding: 8px 12px;
+  padding: 7px 10px;
   border: none;
   border-radius: 9px;
   background: transparent;
@@ -726,7 +818,7 @@ input[type="checkbox"] {
 }
 
 .mode-panel {
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .mode-icon {
@@ -736,8 +828,8 @@ input[type="checkbox"] {
 
 /* 本地产物直传 */
 .local-artifact-quick {
-  margin-bottom: 12px;
-  padding: 11px 13px;
+  margin-bottom: 10px;
+  padding: 9px 11px;
   border: 1px solid rgba(0, 0, 0, 0.06);
   border-left: 3px solid rgba(52, 199, 89, 0.65);
   border-radius: 12px;
@@ -776,7 +868,7 @@ input[type="checkbox"] {
 }
 
 .quick-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--success-text);
   white-space: nowrap;
@@ -787,11 +879,11 @@ input[type="checkbox"] {
 }
 
 .quick-path {
-  margin-top: 7px;
-  padding-top: 7px;
+  margin-top: 5px;
+  padding-top: 5px;
   border-top: 1px dashed rgba(0, 0, 0, 0.1);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-secondary);
   word-break: break-all;
 }
@@ -825,7 +917,7 @@ input[type="checkbox"] {
 
 /* 本地一键编译信息 */
 .local-build-card {
-  padding: 13px 14px;
+  padding: 11px 12px;
   border: 1px solid rgba(0, 0, 0, 0.06);
   border-left: 3px solid rgba(94, 92, 230, 0.55);
   border-radius: 12px;
@@ -926,7 +1018,7 @@ input[type="checkbox"] {
 /* 拖拽上传 */
 .drop-zone {
   margin-bottom: 4px;
-  padding: 16px 14px;
+  padding: 12px 14px;
   border: 1.5px dashed rgba(0, 0, 0, 0.16);
   border-radius: 14px;
   background: #fbfbfd;
@@ -959,19 +1051,19 @@ input[type="checkbox"] {
 }
 
 .drop-icon .icon {
-  width: 30px;
-  height: 30px;
+  width: 24px;
+  height: 24px;
 }
 
 .drop-title {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-main);
 }
 
 .drop-desc {
   margin-top: 3px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-muted);
 }
 
@@ -1320,6 +1412,7 @@ input[type="checkbox"] {
     var(--terminal-bg);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06) inset,
     0 16px 36px -18px rgba(0, 0, 0, 0.5);
+  transition: background 0.2s, box-shadow 0.2s, border-color 0.2s;
 }
 
 .terminal-bar {
@@ -1409,6 +1502,41 @@ input[type="checkbox"] {
   background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
   background-size: 20px 20px;
   background-position: -1px -1px;
+}
+
+/* 未开始发布时，终端退为浅色待机态，避免空白黑框抢占视觉重心 */
+.terminal-card.is-idle .terminal-box {
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  background: #f7f7f9;
+  box-shadow: none;
+}
+
+.terminal-card.is-idle .terminal-bar {
+  background: #f0f0f3;
+  border-bottom-color: rgba(0, 0, 0, 0.06);
+  color: var(--text-muted);
+}
+
+.terminal-card.is-idle .terminal-title,
+.terminal-card.is-idle .terminal-opts label {
+  color: var(--text-muted);
+}
+
+.terminal-card.is-idle .terminal-dots {
+  opacity: 0.45;
+}
+
+.terminal-card.is-idle .terminal-body {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.terminal-card.is-idle #logConsole:empty {
+  background-image: none;
+}
+
+.terminal-card.is-idle #logConsole:empty::before {
+  color: var(--text-muted);
 }
 
 .terminal-body::-webkit-scrollbar-thumb,
@@ -1618,12 +1746,12 @@ input[type="checkbox"] {
 
 .app-cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(560px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(520px, 1fr));
+  gap: 14px;
 }
 
 .item-card {
-  padding: 16px 18px;
+  padding: 14px 16px;
   border: 1px solid rgba(0, 0, 0, 0.06);
   border-radius: 14px;
   background: #fbfbfd;
@@ -1641,8 +1769,8 @@ input[type="checkbox"] {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 12px;
-  padding-bottom: 10px;
+  margin-bottom: 9px;
+  padding-bottom: 8px;
   border-bottom: 1px solid rgba(0, 0, 0, 0.06);
 }
 
@@ -1650,18 +1778,18 @@ input[type="checkbox"] {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-main);
 }
 
 .item-card-desc {
-  margin-bottom: 8px;
-  font-size: 13px;
-  line-height: 1.55;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
   color: var(--text-secondary);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .item-card-desc:last-child {
@@ -1674,6 +1802,12 @@ input[type="checkbox"] {
 }
 
 .item-card-desc code {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
   padding: 2px 6px;
   border-radius: 6px;
   background: rgba(0, 0, 0, 0.045);
@@ -2278,6 +2412,25 @@ input[type="checkbox"] {
   gap: 8px;
 }
 
+.cleanup-scope {
+  padding: 9px 11px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 10px;
+  background: #f7f7f9;
+  color: var(--text-main);
+  font-size: 13px;
+}
+
+.cleanup-estimate {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 149, 0, 0.09);
+  color: var(--warning-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
 .history-table th {
   white-space: nowrap;
 }
@@ -2373,6 +2526,7 @@ input[type="checkbox"] {
 .history-row-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -2451,6 +2605,13 @@ textarea:focus-visible {
   .form-card,
   .terminal-card {
     height: auto;
+  }
+
+  .form-actions {
+    position: static;
+    margin: 8px 0 0;
+    padding: 0;
+    background: none;
   }
 
   .terminal-card {

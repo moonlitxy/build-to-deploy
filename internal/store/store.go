@@ -4,6 +4,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -74,6 +75,31 @@ func (r *Release) Done() bool {
 }
 
 var ErrNotFound = errors.New("记录不存在")
+var ErrProtected = errors.New("发布记录受保护")
+
+type CleanupFilter struct {
+	AppID  string
+	Before time.Time
+}
+
+func deletableReleaseStatus(status string) bool {
+	return status == StatusFailed || status == StatusCanceled
+}
+
+func protectedReleaseError(status string) error {
+	switch status {
+	case StatusSuccess:
+		return fmt.Errorf("%w: 成功发布记录用于历史回滚和镜像保护，不能删除", ErrProtected)
+	case StatusRolledBack:
+		return fmt.Errorf("%w: 自动回滚记录用于镜像保护，不能删除", ErrProtected)
+	case StatusRunning, StatusPending:
+		return fmt.Errorf("%w: 正在执行中的发布记录不能删除", ErrProtected)
+	case StatusNeedsConfirm:
+		return fmt.Errorf("%w: 待确认记录仍可继续部署，请先取消后再删除", ErrProtected)
+	default:
+		return fmt.Errorf("%w: 当前状态 %s 不允许删除", ErrProtected, status)
+	}
+}
 
 type Store struct {
 	mu   sync.Mutex
@@ -145,6 +171,66 @@ func (s *Store) Update(id string, fn func(r *Release)) (*Release, error) {
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// Delete 删除一条失败或中止的发布记录；成功、回滚和仍在执行的记录必须保留。
+func (s *Store) Delete(id string) (*Release, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, r := range s.list {
+		if r.ID != id {
+			continue
+		}
+		if !deletableReleaseStatus(r.Status) {
+			return nil, protectedReleaseError(r.Status)
+		}
+		next := make([]*Release, 0, len(s.list)-1)
+		next = append(next, s.list[:i]...)
+		next = append(next, s.list[i+1:]...)
+		old := s.list
+		s.list = next
+		if err := s.saveLocked(); err != nil {
+			s.list = old
+			return nil, err
+		}
+		return r.Clone(), nil
+	}
+	return nil, ErrNotFound
+}
+
+// Cleanup 批量清理指定范围内失败或中止的发布记录，返回实际删除的记录。
+func (s *Store) Cleanup(filter CleanupFilter) ([]*Release, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]*Release, 0, len(s.list))
+	var deleted []*Release
+	skipped := 0
+	for _, r := range s.list {
+		if filter.AppID != "" && r.App != filter.AppID {
+			kept = append(kept, r)
+			continue
+		}
+		if !filter.Before.IsZero() && !r.CreatedAt.Before(filter.Before) {
+			kept = append(kept, r)
+			continue
+		}
+		if !deletableReleaseStatus(r.Status) {
+			kept = append(kept, r)
+			skipped++
+			continue
+		}
+		deleted = append(deleted, r.Clone())
+	}
+	if len(deleted) == 0 {
+		return nil, skipped, nil
+	}
+	old := s.list
+	s.list = kept
+	if err := s.saveLocked(); err != nil {
+		s.list = old
+		return nil, 0, err
+	}
+	return deleted, skipped, nil
 }
 
 func (s *Store) Get(id string) (*Release, error) {

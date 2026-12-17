@@ -210,6 +210,8 @@ func (s *Server) Handler() http.Handler {
 	// 发布流水线
 	mux.HandleFunc("GET /api/releases", s.listReleases)
 	mux.HandleFunc("POST /api/releases", s.startRelease)
+	mux.HandleFunc("POST /api/releases/cleanup", s.cleanupReleases)
+	mux.HandleFunc("DELETE /api/releases/{id}", s.deleteRelease)
 	mux.HandleFunc("POST /api/releases/{id}/rollback", s.rollbackRelease)
 	mux.HandleFunc("GET /api/releases/{id}", s.getRelease)
 	mux.HandleFunc("GET /api/releases/{id}/events", s.releaseEvents)
@@ -1438,6 +1440,80 @@ func (s *Server) listReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.engine.Store.List(appFilter, limit))
+}
+
+func (s *Server) removeReleaseLog(id string) error {
+	if err := os.Remove(s.engine.LogPath(id)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) deleteRelease(w http.ResponseWriter, r *http.Request) {
+	id, ok := releaseID(w, r)
+	if !ok {
+		return
+	}
+	rel, err := s.engine.Store.Delete(id)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, store.ErrProtected):
+			writeErr(w, http.StatusConflict, err.Error())
+		default:
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	resp := map[string]any{"ok": true, "deletedId": rel.ID, "app": rel.App, "tag": rel.Tag}
+	if logErr := s.removeReleaseLog(id); logErr != nil {
+		resp["logWarning"] = fmt.Sprintf("记录已删除，但日志文件清理失败: %v", logErr)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) cleanupReleases(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AppID         string `json:"appId"`
+		OlderThanDays int    `json:"olderThanDays"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.AppID != "" && !config.IDRe.MatchString(req.AppID) {
+		writeErr(w, http.StatusBadRequest, "app 参数不合法")
+		return
+	}
+	if req.OlderThanDays < 0 || req.OlderThanDays > 3650 {
+		writeErr(w, http.StatusBadRequest, "时间范围必须在 0-3650 天之间")
+		return
+	}
+	var before time.Time
+	if req.OlderThanDays > 0 {
+		before = time.Now().AddDate(0, 0, -req.OlderThanDays)
+	}
+	deleted, skipped, err := s.engine.Store.Cleanup(store.CleanupFilter{AppID: req.AppID, Before: before})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	deletedIDs := make([]string, 0, len(deleted))
+	warnings := make([]string, 0)
+	for _, rel := range deleted {
+		deletedIDs = append(deletedIDs, rel.ID)
+		if logErr := s.removeReleaseLog(rel.ID); logErr != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", rel.ID, logErr))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"removed":    len(deleted),
+		"skipped":    skipped,
+		"deletedIds": deletedIDs,
+		"warnings":   warnings,
+	})
 }
 
 func (s *Server) startRelease(w http.ResponseWriter, r *http.Request) {

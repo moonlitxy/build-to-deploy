@@ -2,6 +2,7 @@ package tests
 
 import (
 	"build-to-deploy/internal/store"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -157,4 +158,94 @@ func TestStoreStoreCopyAndDone(t *testing.T) {
 		t.Fatal("success 应算结束")
 	}
 	_ = os.Getenv("")
+}
+
+func TestStoreDeleteOnlyFailedOrCanceled(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "releases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	statuses := []string{
+		store.StatusSuccess,
+		store.StatusFailed,
+		store.StatusCanceled,
+		store.StatusRunning,
+		store.StatusNeedsConfirm,
+		store.StatusRolledBack,
+	}
+	for i, status := range statuses {
+		r := newStoreRelease("r-"+status, "app", "v1")
+		r.Status = status
+		r.CreatedAt = base.Add(time.Duration(i) * time.Second)
+		if err := st.Add(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, status := range []string{store.StatusSuccess, store.StatusRunning, store.StatusNeedsConfirm, store.StatusRolledBack} {
+		if _, err := st.Delete("r-" + status); !errors.Is(err, store.ErrProtected) {
+			t.Fatalf("状态 %s 应受保护: %v", status, err)
+		}
+	}
+	if _, err := st.Delete("r-failed"); err != nil {
+		t.Fatalf("failed 应可删除: %v", err)
+	}
+	if _, err := st.Delete("r-canceled"); err != nil {
+		t.Fatalf("canceled 应可删除: %v", err)
+	}
+	if _, err := st.Get("r-failed"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("已删除记录不应存在: %v", err)
+	}
+	if _, err := st.Delete("missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("不存在记录应返回 ErrNotFound: %v", err)
+	}
+}
+
+func TestStoreCleanupFiltersAndPersists(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "releases.json")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().AddDate(0, 0, -60)
+	recent := time.Now().AddDate(0, 0, -1)
+	add := func(id, app, status string, created time.Time) {
+		r := newStoreRelease(id, app, "v1")
+		r.Status = status
+		r.CreatedAt = created
+		if err := st.Add(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("old-failed-a", "a", store.StatusFailed, old)
+	add("old-canceled-a", "a", store.StatusCanceled, old)
+	add("old-success-a", "a", store.StatusSuccess, old)
+	add("recent-failed-a", "a", store.StatusFailed, recent)
+	add("old-failed-b", "b", store.StatusFailed, old)
+
+	before := time.Now().AddDate(0, 0, -30)
+	deleted, skipped, err := st.Cleanup(store.CleanupFilter{AppID: "a", Before: before})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 2 || skipped != 1 {
+		t.Fatalf("清理结果 = %d deleted, %d skipped", len(deleted), skipped)
+	}
+	for _, id := range []string{"old-failed-a", "old-canceled-a"} {
+		if _, err := st.Get(id); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s 应被清理: %v", id, err)
+		}
+	}
+	for _, id := range []string{"old-success-a", "recent-failed-a", "old-failed-b"} {
+		if _, err := st.Get(id); err != nil {
+			t.Fatalf("%s 应保留: %v", id, err)
+		}
+	}
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.List("", 0); len(got) != 3 {
+		t.Fatalf("清理结果应持久化，剩余 %d 条", len(got))
+	}
 }

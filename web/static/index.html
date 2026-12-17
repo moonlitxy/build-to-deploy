@@ -28,6 +28,7 @@
   <symbol id="i-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 21 19.5H3z"/><path d="M12 9.5v4M12 16.5h.01"/></symbol>
   <symbol id="i-undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h9.5a6.5 6.5 0 0 1 0 13H9"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11"/><path d="m7.5 10 4.5 4.5 4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="m6.5 7 .8 12.5h9.4L17.5 7"/><path d="M10 11v5M14 11v5"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/></symbol>
   <symbol id="i-arrow-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V4"/><path d="m5.5 10.5 6.5-6.5 6.5 6.5"/></symbol>
   <symbol id="i-rocket" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 10.5 13.5"/><path d="M21 3 14 21l-3.5-7.5L3 10z"/></symbol>
@@ -75,6 +76,13 @@
           <span class="tag-badge">无需登录 · 本地直连</span>
         </div>
 
+        <div class="form-group deploy-server-group">
+          <div class="deploy-server-row">
+            <span class="deploy-server-label">已连接服务器</span>
+            <div id="deployServerChips" class="deploy-server-chips"></div>
+          </div>
+        </div>
+
         <div class="form-group">
           <label>选择发布应用</label>
           <select id="deployAppSelect"></select>
@@ -88,6 +96,16 @@
           <div class="path-item"><span class="p-label"><svg class="icon"><use href="#i-file"/></svg>K8s 配置</span> <span id="pvYamlDir" class="p-val">-</span></div>
           <div class="path-item hidden" id="pvDockerItem"><span class="p-label"><svg class="icon"><use href="#i-container"/></svg>Docker 容器</span> <span id="pvDocker" class="p-val">-</span></div>
           <div class="path-item"><span class="p-label"><svg class="icon"><use href="#i-tag"/></svg>目标镜像</span> <span id="pvImage" class="p-val">-</span></div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group flex-1">
+            <label>镜像 Tag / 版本号 <span class="req">*</span></label>
+            <input type="text" id="tagInput" name="release_image_tag_val" placeholder="如: v1.0.0 或 20261109.1" autocomplete="new-password" data-lpignore="true" data-form-type="other" readonly onfocus="this.removeAttribute('readonly');">
+            <div id="currentVersionLine" class="current-version-line">线上当前版本：连接服务器后可查看</div>
+            <div id="tagRelationLine" class="tag-relation-line"></div>
+            <div id="tagTip" class="hint">字母、数字、. _ -，若服务器已存在同名 Tag 会触发弹窗确认</div>
+          </div>
         </div>
 
         <!-- 本地构建与产物来源切换器 -->
@@ -152,16 +170,6 @@
           </div>
         </div>
 
-        <div class="form-row">
-          <div class="form-group flex-1">
-            <label>镜像 Tag / 版本号 <span class="req">*</span></label>
-            <input type="text" id="tagInput" name="release_image_tag_val" placeholder="如: v1.0.0 或 20261109.1" autocomplete="new-password" data-lpignore="true" data-form-type="other" readonly onfocus="this.removeAttribute('readonly');">
-            <div id="currentVersionLine" class="current-version-line">线上当前版本：连接服务器后可查看</div>
-            <div id="tagRelationLine" class="tag-relation-line"></div>
-            <div id="tagTip" class="hint">字母、数字、. _ -，若服务器已存在同名 Tag 会触发弹窗确认</div>
-          </div>
-        </div>
-
         <div class="form-group">
           <label>发布备注说明</label>
           <textarea id="remarkInput" placeholder="选填，可输入本次发布说明" rows="2" maxlength="200" autocomplete="off" name="release_custom_note"></textarea>
@@ -175,7 +183,7 @@
       </div>
 
       <!-- 右侧：流水线进度与实时日志 -->
-      <div class="card terminal-card">
+      <div class="card terminal-card is-idle">
         <div class="card-header">
           <div class="pipe-header-left">
             <h3>流水线执行状态</h3>
@@ -422,6 +430,9 @@
           </div>
         </div>
         <div class="history-actions">
+          <button id="cleanupHistoryBtn" class="btn btn-secondary btn-sm">
+            <svg class="icon"><use href="#i-trash"/></svg> 清理失败记录
+          </button>
           <button id="refreshHistoryBtn" class="btn btn-secondary btn-sm">
             <svg class="icon"><use href="#i-refresh"/></svg> 刷新记录
           </button>
@@ -791,6 +802,40 @@
         </div>
       </div>
       <pre id="releaseLogModalBody" class="terminal-body history-log-pre">加载中...</pre>
+    </div>
+  </div>
+</div>
+
+<!-- 模态弹窗：清理失败/中止发布记录 -->
+<div id="cleanupHistoryModal" class="modal-backdrop hidden">
+  <div class="modal-card modal-warn">
+    <div class="modal-header">
+      <div>
+        <h3 class="modal-title">清理失败/中止记录</h3>
+        <div class="tip">成功、回滚、运行中和待确认记录不会删除</div>
+      </div>
+      <button id="closeCleanupHistoryBtn" class="close-btn">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label>应用范围</label>
+        <div id="cleanupHistoryScope" class="cleanup-scope">全部应用</div>
+      </div>
+      <div class="form-group">
+        <label>时间范围</label>
+        <select id="cleanupHistoryRange">
+          <option value="0">全部时间</option>
+          <option value="7">早于 7 天</option>
+          <option value="30">早于 30 天</option>
+          <option value="90">早于 90 天</option>
+        </select>
+      </div>
+      <div id="cleanupHistoryEstimate" class="cleanup-estimate"></div>
+      <p class="warn-foot">只会删除失败和已中止的发布记录及对应本地日志，不会删除远程产物或 Docker 镜像。</p>
+    </div>
+    <div class="modal-footer">
+      <button id="cancelCleanupHistoryBtn" class="btn btn-secondary">取消</button>
+      <button id="confirmCleanupHistoryBtn" class="btn btn-danger">确认清理</button>
     </div>
   </div>
 </div>
