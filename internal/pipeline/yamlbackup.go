@@ -319,6 +319,21 @@ type YamlRestoreRequest struct {
 	Remark   string `json:"remark"`
 }
 
+// YamlBackupRestorePath 校验并返回某份 YAML 快照对应的远程目标路径。
+func YamlBackupRestorePath(app *config.AppConfig, meta YamlBackupMeta) (string, error) {
+	yamlPath := strings.TrimSpace(meta.YamlPath)
+	if yamlPath == "" {
+		yamlPath = k8sYamlFilePath(app)
+	}
+	if !isYamlPath(yamlPath) {
+		return "", errors.New("该备份没有记录具体 YAML 文件路径，无法恢复")
+	}
+	if cur := k8sYamlFilePath(app); isYamlPath(cur) && cur != yamlPath {
+		return "", fmt.Errorf("备份对应的 YAML 路径 (%s) 与当前应用配置 (%s) 不一致，请先确认应用配置", yamlPath, cur)
+	}
+	return yamlPath, nil
+}
+
 // StartYamlRestore 创建一条 restore 发布记录并异步执行，复用现有日志/状态推送。
 func (e *Engine) StartYamlRestore(req YamlRestoreRequest) (*store.Release, error) {
 	app := e.Cfg.FindApp(req.AppID)
@@ -336,15 +351,9 @@ func (e *Engine) StartYamlRestore(req YamlRestoreRequest) (*store.Release, error
 	if srv == nil {
 		return nil, fmt.Errorf("未找到服务器配置: %s", app.ServerID)
 	}
-	yamlPath := strings.TrimSpace(meta.YamlPath)
-	if yamlPath == "" {
-		yamlPath = k8sYamlFilePath(app)
-	}
-	if !isYamlPath(yamlPath) {
-		return nil, errors.New("该备份没有记录具体 YAML 文件路径，无法恢复")
-	}
-	if cur := k8sYamlFilePath(app); isYamlPath(cur) && cur != yamlPath {
-		return nil, fmt.Errorf("备份对应的 YAML 路径 (%s) 与当前应用配置 (%s) 不一致，请先确认应用配置", yamlPath, cur)
+	yamlPath, err := YamlBackupRestorePath(app, meta)
+	if err != nil {
+		return nil, err
 	}
 	if req.Apply {
 		if err := validateAppForPipeline(app); err != nil {

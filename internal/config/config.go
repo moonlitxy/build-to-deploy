@@ -857,6 +857,49 @@ func (c *Config) AppBackups() ([]AppBackup, error) {
 	return out, nil
 }
 
+// AppBackupDiff 返回当前应用配置与指定备份内容的 YAML 文本，供恢复前预览差异。
+func (c *Config) AppBackupDiff(name string) (string, string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	path, err := c.findAppBackupPath(name)
+	if err != nil {
+		return "", "", err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("读取备份失败: %w", err)
+	}
+	var payload appBackupFile
+	if err := yaml.Unmarshal(b, &payload); err != nil {
+		return "", "", fmt.Errorf("备份文件损坏: %w", err)
+	}
+	if payload.App == nil || payload.App.ID == "" {
+		return "", "", fmt.Errorf("备份文件缺少应用配置")
+	}
+	backupApp := *payload.App
+	normalizeApp(&backupApp)
+	after, err := yaml.Marshal(&backupApp)
+	if err != nil {
+		return "", "", err
+	}
+	var current *AppConfig
+	for _, app := range c.Apps {
+		if app.ID == backupApp.ID {
+			cp := *app
+			current = &cp
+			break
+		}
+	}
+	var before []byte
+	if current != nil {
+		before, err = yaml.Marshal(current)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	return string(before), string(after), nil
+}
+
 // findAppBackupPath 在备份目录中按文件名精确查找，避免用户传入路径穿越
 func (c *Config) findAppBackupPath(name string) (string, error) {
 	if name == "" || name != filepath.Base(name) || !strings.HasSuffix(name, ".yaml") {

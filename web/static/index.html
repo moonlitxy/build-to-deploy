@@ -220,6 +220,7 @@
             </div>
             <span class="terminal-title">实时执行日志 (SSE 实时推流)</span>
             <div class="terminal-opts">
+              <label title="发布结束后发送浏览器通知"><input type="checkbox" id="notifyOnFinish"> 完成提醒</label>
               <label><input type="checkbox" id="autoScrollLog" checked> 自动滚动</label>
               <button id="clearLogBtn" class="btn-text">清空</button>
             </div>
@@ -478,6 +479,27 @@
       <button id="conflictCancelBtn" class="btn btn-secondary">取消发布</button>
       <button id="conflictRebuildBtn" class="btn btn-secondary hidden">仍然重新构建镜像</button>
       <button id="conflictConfirmBtn" class="btn btn-danger">确认覆盖并继续发布</button>
+    </div>
+  </div>
+</div>
+
+<!-- 模态弹窗：发布前确认摘要 -->
+<div id="deployConfirmModal" class="modal-backdrop hidden">
+  <div class="modal-card modal-warn is-notice">
+    <div class="modal-header">
+      <div>
+        <h3 class="modal-title">发布前确认</h3>
+        <div class="tip">请核对目标服务器、版本与产物，确认后才开始执行</div>
+      </div>
+      <button id="closeDeployConfirmBtn" class="close-btn">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="deployConfirmSummary" class="deploy-summary-grid"></div>
+      <p class="warn-foot" id="deployConfirmFoot">确认后系统将执行版本预检；如发现版本冲突会再次提示。</p>
+    </div>
+    <div class="modal-footer">
+      <button id="cancelDeployConfirmBtn" class="btn btn-secondary">取消</button>
+      <button id="confirmDeploySummaryBtn" class="btn btn-primary">确认并继续</button>
     </div>
   </div>
 </div>
@@ -779,6 +801,22 @@
     </div>
     <div class="modal-footer">
       <button id="saveAppBtn" class="btn btn-primary">保存应用配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- 模态弹窗：配置/YAML 恢复前差异预览 -->
+<div id="diffPreviewModal" class="modal-backdrop hidden">
+  <div class="modal-card modal-large diff-modal-card">
+    <div class="modal-header">
+      <div>
+        <h3 class="modal-title" id="diffPreviewTitle">恢复前差异预览</h3>
+        <div class="tip" id="diffPreviewSub">-</div>
+      </div>
+      <button id="closeDiffPreviewBtn" class="close-btn">&times;</button>
+    </div>
+    <div class="modal-body diff-modal-body">
+      <pre id="diffPreviewBody" class="diff-preview-pre"></pre>
     </div>
   </div>
 </div>

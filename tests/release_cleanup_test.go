@@ -86,3 +86,26 @@ func TestAPIReleaseDeleteAndCleanupProtection(t *testing.T) {
 		t.Fatalf("删除不存在记录应 404，实际 %d", rec.Code)
 	}
 }
+
+func TestAPIRetryReleaseValidation(t *testing.T) {
+	srv, _, _, _ := newTestServer(t)
+	eng := api.NewServerForTest(srv).Engine()
+	h := srv.Handler()
+	if err := eng.Store.Add(&store.Release{ID: "ok-1", App: "demo", Kind: "deploy", Tag: "v1", Image: "app/demo:v1", Status: store.StatusSuccess}); err != nil {
+		t.Fatal(err)
+	}
+	rec := do(t, h, "POST", "/api/releases/ok-1/retry", "", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("成功记录不应允许重试: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := eng.Store.Add(&store.Release{ID: "failed-no-stage", App: "demo", Kind: "deploy", Tag: "v2", Image: "app/demo:v2", Status: store.StatusFailed}); err != nil {
+		t.Fatal(err)
+	}
+	rec = do(t, h, "POST", "/api/releases/failed-no-stage/retry", "", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺少失败阶段应拒绝重试: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec = do(t, h, "POST", "/api/releases/missing/retry", "", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("不存在记录应 404，实际 %d", rec.Code)
+	}
+}

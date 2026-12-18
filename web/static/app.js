@@ -29,6 +29,7 @@ const state = {
   artifactBackups: [],
   // 镜像内容重复暂停时的结构化信息（来自 SSE duplicate 事件），供确认弹窗使用
   pendingDuplicate: null,
+  notifiedReleases: new Set(),
   // 各应用线上当前版本（按 appId 缓存），来自 /api/apps/{id}/current-version
   currentVersions: {},
   // 建议 Tag 只预填一次，用户手动改过之后不再覆盖
@@ -44,6 +45,7 @@ const state = {
     podServerId: '',
     podNamespace: '',
     configServerId: '',
+    notifyOnFinish: false,
   },
 };
 
@@ -62,6 +64,7 @@ function loadPrefs() {
         podServerId: parsed.podServerId || '',
         podNamespace: parsed.podNamespace || '',
         configServerId: parsed.configServerId || '',
+        notifyOnFinish: !!parsed.notifyOnFinish,
       };
     }
   } catch (_) {}
@@ -186,6 +189,75 @@ function showToast(message, tone = 'error') {
   }, 2400);
 }
 
+function syncNotifyToggle() {
+  const chk = $('notifyOnFinish');
+  if (!chk) return;
+  if (!('Notification' in window)) {
+    chk.disabled = true;
+    chk.checked = false;
+    chk.title = '当前浏览器不支持系统通知';
+    return;
+  }
+  const granted = Notification.permission === 'granted';
+  chk.checked = !!state.prefs.notifyOnFinish && granted;
+  if (state.prefs.notifyOnFinish && !granted) {
+    state.prefs.notifyOnFinish = false;
+    savePrefs();
+  }
+}
+
+async function onNotifyToggleChange(e) {
+  const enabled = e.target.checked;
+  if (!enabled) {
+    state.prefs.notifyOnFinish = false;
+    savePrefs();
+    return;
+  }
+  if (!('Notification' in window)) {
+    e.target.checked = false;
+    showToast('当前浏览器不支持系统通知');
+    return;
+  }
+  if (Notification.permission === 'default') {
+    await Notification.requestPermission();
+  }
+  if (Notification.permission !== 'granted') {
+    e.target.checked = false;
+    state.prefs.notifyOnFinish = false;
+    savePrefs();
+    showToast('浏览器未允许通知，无法开启完成提醒');
+    return;
+  }
+  state.prefs.notifyOnFinish = true;
+  savePrefs();
+}
+
+function notifyReleaseFinished(rel) {
+  if (!rel || !state.prefs.notifyOnFinish) return;
+  const key = `${rel.id}:${rel.finishedAt || rel.status}`;
+  if (state.notifiedReleases.has(key)) return;
+  state.notifiedReleases.add(key);
+  const statusMap = {
+    success: '发布完成',
+    failed: '发布失败',
+    canceled: '已中止',
+    rolledback: '已自动回滚',
+    needs_confirm: '等待确认',
+  };
+  const statusText = statusMap[rel.status] || rel.status || '状态更新';
+  const title = `DeployOne · ${statusText}`;
+  const body = `${rel.app || '应用'} [${rel.tag || '-'}] ${statusText}`;
+  if ('Notification' in window && Notification.permission === 'granted') {
+    const notice = new Notification(title, { body, tag: key });
+    notice.onclick = () => {
+      window.focus();
+      notice.close();
+    };
+    return;
+  }
+  showToast(`${title}：${body}`, rel.status === 'success' ? 'success' : 'error');
+}
+
 // ---------------- 初始化 ----------------
 function clearBrowserAutofill() {
   const badValues = ['admin', 'root', 'deploy'];
@@ -202,6 +274,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupTabs();
   setupDropZone();
   setupButtons();
+  syncNotifyToggle();
+  $('notifyOnFinish').addEventListener('change', onNotifyToggleChange);
   $('remarkInput').value = '';
   $('tagInput').value = '';
   // 多重延迟防御浏览器密码管理器把保存的 admin 自动填入 Tag 或备注输入框
@@ -728,6 +802,9 @@ function compareVersion(a, b) {
 // ---------------- 发布主流程 ----------------
 function setupButtons() {
   $('startDeployBtn').addEventListener('click', onStartDeployClick);
+  $('closeDeployConfirmBtn').addEventListener('click', () => $('deployConfirmModal').classList.add('hidden'));
+  $('cancelDeployConfirmBtn').addEventListener('click', () => $('deployConfirmModal').classList.add('hidden'));
+  $('confirmDeploySummaryBtn').addEventListener('click', confirmDeploySummary);
   $('conflictConfirmBtn').addEventListener('click', () => {
     // 同一个弹窗承载两种场景：版本冲突（覆盖/复用）与镜像内容重复（仍在部署中确认继续）
     if ($('conflictModal').dataset.mode === 'duplicate') {
@@ -1042,6 +1119,49 @@ async function onStartDeployClick() {
     return showToast(serverConnectHint(app ? app.serverId : ''));
   }
 
+  state.pendingDeploySummary = { appId, tag, remark, isLocalBuild, useDefaultArtifact };
+  renderDeployConfirmSummary(app, tag, isLocalBuild, useDefaultArtifact);
+  $('deployConfirmModal').classList.remove('hidden');
+}
+
+function renderDeployConfirmSummary(app, tag, isLocalBuild, useDefaultArtifact) {
+  const srv = state.servers.find((s) => s.id === app.serverId);
+  const serverText = srv ? `${srv.name} (${srv.user}@${srv.host}:${srv.port || 22})` : app.serverId;
+  let artifactText = '-';
+  if (isLocalBuild) {
+    artifactText = `本地编译：${app.localBuildCmd || '-'} → ${app.localArtifactPath || '-'}`;
+  } else if (state.selectedFile) {
+    artifactText = `手动选择：${state.selectedFile.name} (${fmtSize(state.selectedFile.size)})`;
+  } else if (useDefaultArtifact) {
+    const info = state.localArtifactInfo || {};
+    artifactText = `默认产物：${info.path || app.localArtifactPath || '-'}`;
+  }
+  const deployText = app.deployMode === 'docker'
+    ? `Docker 容器 · ${app.dockerContainer || app.name}`
+    : `K8s · ${app.namespace || 'default'}/${app.deployment || app.name}`;
+  const backupText = app.localBackup === false ? '服务器端备份' : '服务器端备份 + 本地备份';
+  const item = (label, value, extra = '') => `<div class="deploy-summary-item ${extra}">
+    <span class="deploy-summary-label">${escapeHtml(label)}</span>
+    <span class="deploy-summary-value ${extra.includes('mono') ? 'mono' : ''}">${escapeHtml(value)}</span>
+  </div>`;
+  $('deployConfirmSummary').innerHTML = [
+    item('目标服务器', serverText, 'wide'),
+    item('发布应用', `${app.name} (${app.type || 'jar'})`),
+    item('目标版本', tag, 'mono'),
+    item('产物来源', artifactText, 'wide'),
+    item('部署方式', deployText),
+    item('目标镜像', `${app.image || '-'}:${tag}`, 'mono wide'),
+    item('产物目录', app.artifactDir || '-', 'mono'),
+    item('备份策略', backupText),
+  ].join('');
+  $('deployConfirmFoot').textContent = '确认后系统将先执行版本与产物预检；若发现版本冲突或重复镜像，会再次弹窗确认。';
+}
+
+async function runDeployPrechecks(params) {
+  const { appId, tag, remark, isLocalBuild, useDefaultArtifact } = params;
+  const app = state.apps.find((a) => a.id === appId);
+  if (!app) return showToast('应用配置不存在');
+
   appendLog(`\n[本地] 准备发布应用: ${appId}, Tag: ${tag} (${isLocalBuild ? '本地一键编译并上传' : '直接上传已有产物'})`);
   appendLog('[本地] 正在向服务器执行版本预检 (Precheck)...');
 
@@ -1102,6 +1222,22 @@ async function onStartDeployClick() {
 
   // 无冲突，直接开始
   startDeployPipeline(appId, tag, remark, false, isLocalBuild, useDefaultArtifact);
+}
+
+async function confirmDeploySummary() {
+  const params = state.pendingDeploySummary;
+  if (!params) return;
+  $('deployConfirmModal').classList.add('hidden');
+  const btn = $('confirmDeploySummaryBtn');
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在预检...';
+  try {
+    await runDeployPrechecks(params);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
 }
 
 // showConflictModal 展示预检冲突并让用户确认；k8s-image（线上内容重复）与会丢弃线上版本的覆盖都不是"复用"
@@ -1491,6 +1627,7 @@ function listenReleaseEvents(releaseId, isReconnect = false) {
     } else if (rel.status === 'rolledback') {
       updateStatus('failed', '已自动回滚');
     }
+    if (finished) notifyReleaseFinished(rel);
     // 终态立即收起中止按钮：不能等 SSE end，否则发布完成后仍显示可中止
     if (finished) {
       state.isDeploying = false;
@@ -1823,7 +1960,10 @@ async function loadAppBackups() {
         <span class="backup-tag">版本 ${escapeHtml(b.tag || 'no-tag')}</span>
         <span class="backup-time">${fmtTime(b.createdAt)}</span>
         <span class="backup-size">${fmtSize(b.size)}</span>
-        <button class="btn btn-secondary btn-sm" onclick="restoreAppBackup('${escapeHtml(b.name)}')">恢复此版本</button>
+        <div class="backup-actions">
+          <button class="btn btn-secondary btn-sm" onclick="previewAppBackupDiff('${escapeHtml(b.name)}')">查看差异</button>
+          <button class="btn btn-secondary btn-sm" onclick="restoreAppBackup('${escapeHtml(b.name)}')">恢复此版本</button>
+        </div>
       </div>`).join('');
     return `<div class="backup-group">
       <div class="backup-group-head">
@@ -1847,6 +1987,46 @@ window.restoreAppBackup = async function (name) {
   }
   await refreshConfigs();
   showToast('该服务配置已恢复', 'success');
+};
+
+function renderDiffPreview(diff) {
+  if (!diff || !diff.trim()) {
+    return '<div class="diff-empty">当前内容与备份内容一致，没有差异。</div>';
+  }
+  return diff.split('\n').map((line) => {
+    let cls = 'diff-line';
+    if (line.startsWith('@@')) cls += ' diff-line-hunk';
+    else if (line.startsWith('+++') || line.startsWith('---')) cls += ' diff-line-file';
+    else if (line.startsWith('+')) cls += ' diff-line-add';
+    else if (line.startsWith('-')) cls += ' diff-line-del';
+    return `<span class="${cls}">${escapeHtml(line) || ' '}</span>`;
+  }).join('');
+}
+
+function showDiffPreview(title, sub, diff) {
+  $('diffPreviewTitle').textContent = title;
+  $('diffPreviewSub').textContent = sub || '-';
+  $('diffPreviewBody').innerHTML = renderDiffPreview(diff);
+  $('diffPreviewModal').classList.remove('hidden');
+}
+
+window.previewAppBackupDiff = async function (name) {
+  const res = await api('GET', `/api/config/app-backups/diff?name=${encodeURIComponent(name)}`);
+  if (!res.ok) {
+    showToast(`读取差异失败: ${res.data.error || res.status}`);
+    return;
+  }
+  showDiffPreview('配置恢复前差异预览', `当前配置 → 备份 ${name}`, res.data.diff || '');
+};
+
+window.previewYamlBackupDiff = async function (appId, name) {
+  const res = await api('GET', `/api/config/yaml-backups/diff?appId=${encodeURIComponent(appId)}&name=${encodeURIComponent(name)}`);
+  if (!res.ok) {
+    showToast(`读取差异失败: ${res.data.error || res.status}`);
+    return;
+  }
+  const warning = res.data.warning ? ` · ${res.data.warning}` : '';
+  showDiffPreview('YAML 恢复前差异预览', `${res.data.path || ''} · 当前文件 → 备份${warning}`, res.data.diff || '');
 };
 
 // ---------------- 远程 YAML 快照（发布前备份） ----------------
@@ -1883,6 +2063,7 @@ async function loadYamlBackups() {
         <span class="backup-size">${fmtSize(b.size)}</span>
         <div class="backup-actions">
           <a class="btn btn-secondary btn-sm" href="/api/config/yaml-backups/download?${q}" download>下载</a>
+          <button class="btn btn-secondary btn-sm" onclick="previewYamlBackupDiff('${escapeHtml(b.appId || '')}','${escapeHtml(b.name || '')}')">查看差异</button>
           <button class="btn btn-secondary btn-sm" onclick="restoreYamlBackup('${escapeHtml(b.appId || '')}','${escapeHtml(b.name || '')}',false)">只恢复文件</button>
           <button class="btn btn-warn btn-sm" onclick="restoreYamlBackup('${escapeHtml(b.appId || '')}','${escapeHtml(b.name || '')}',true)">恢复并发布</button>
         </div>
@@ -3150,6 +3331,11 @@ function renderHistoryTable(list) {
                 ${ic('undo')} 回滚
               </button>
             ` : ''}
+            ${canRetryHistoryRecord(r) ? `
+              <button class="btn btn-secondary btn-sm" title="从失败阶段继续，已成功阶段不重跑" onclick="retryReleaseHistory('${escapeHtml(r.id)}', '${escapeHtml(r.app)}', '${escapeHtml(r.tag)}')">
+                ${ic('refresh')} 重试
+              </button>
+            ` : ''}
             ${canDeleteHistoryRecord(r) ? `
               <button class="btn btn-danger btn-sm" title="删除本地记录和日志，不删除远程产物或镜像" onclick="deleteReleaseHistory('${escapeHtml(r.id)}', '${escapeHtml(r.app)}', '${escapeHtml(r.tag)}')">
                 ${ic('trash')} 删除
@@ -3166,6 +3352,11 @@ function canDeleteHistoryRecord(record) {
   return record && (record.status === 'failed' || record.status === 'canceled');
 }
 
+function canRetryHistoryRecord(record) {
+  return record && record.kind === 'deploy' && record.status === 'failed' &&
+    Array.isArray(record.stages) && record.stages.some((s) => s.status === 'failed');
+}
+
 window.deleteReleaseHistory = async function (id, app, tag) {
   if (!confirm(`确定删除发布记录 ${app} [${tag}] 吗？\n只会删除本地记录和日志，不会删除远程产物或镜像。`)) return;
   const res = await api('DELETE', `/api/releases/${encodeURIComponent(id)}`);
@@ -3175,6 +3366,35 @@ window.deleteReleaseHistory = async function (id, app, tag) {
   }
   showToast(res.data.logWarning || '发布记录已删除', res.data.logWarning ? 'error' : 'success');
   await loadHistory();
+};
+
+window.retryReleaseHistory = async function (id, appId, tag) {
+  if (!confirm(`确定从失败阶段重试 ${appId} [${tag}] 吗？\n已成功的阶段不会重复执行，原记录和日志会继续保留。`)) return;
+  const res = await api('POST', `/api/releases/${encodeURIComponent(id)}/retry`);
+  if (!res.ok) {
+    showToast(`重试失败: ${res.data.error || res.status}`);
+    return;
+  }
+  document.querySelector('.tab-btn[data-tab="deploy"]').click();
+  const app = state.apps.find((a) => a.id === appId);
+  if (app && isServerConnected(app.serverId)) {
+    state.prefs.deployServerId = app.serverId;
+    savePrefs();
+    renderDeployAppSelect();
+  }
+  if (Array.from($('deployAppSelect').options).some((o) => o.value === appId)) {
+    $('deployAppSelect').value = appId;
+    handleDeployAppChange();
+  }
+  $('tagInput').value = tag || '';
+  $('logConsole').textContent = '';
+  $('pipelineStages').innerHTML = '';
+  state.releaseId = id;
+  state.isDeploying = true;
+  $('startDeployBtn').disabled = true;
+  $('cancelReleaseBtn').classList.remove('hidden');
+  updateStatus('running', '正在重试失败阶段...');
+  listenReleaseEvents(id);
 };
 
 function cleanupHistoryScope() {
@@ -3282,6 +3502,9 @@ window.openReleaseLogModal = async function (id, app, tag, createdAt) {
 
 $('closeReleaseLogBtn').addEventListener('click', () => {
   $('releaseLogModal').classList.add('hidden');
+});
+$('closeDiffPreviewBtn').addEventListener('click', () => {
+  $('diffPreviewModal').classList.add('hidden');
 });
 
 $('historyAppFilter').addEventListener('change', loadHistory);

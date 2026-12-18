@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 
@@ -39,6 +40,54 @@ func (s *Server) downloadYamlBackup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+name+"\"")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write([]byte(content))
+}
+
+func (s *Server) diffYamlBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConn(w) {
+		return
+	}
+	appID := r.URL.Query().Get("appId")
+	name := r.URL.Query().Get("name")
+	app := s.cfg.FindApp(appID)
+	if app == nil {
+		writeErr(w, http.StatusBadRequest, "应用不存在")
+		return
+	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, "应用未绑定有效的 SSH 服务器")
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
+	meta, backup, err := pipeline.ReadYamlBackup(s.cfg, appID, name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if meta.ServerID != "" && meta.ServerID != app.ServerID {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("该备份来自服务器 %s，当前应用绑定的是 %s，已拒绝预览", meta.ServerID, app.ServerID))
+		return
+	}
+	yamlPath, err := pipeline.YamlBackupRestorePath(app, meta)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	current, readErr := s.run.ReadRemoteFile(srv, yamlPath)
+	resp := map[string]any{
+		"appId":  appID,
+		"name":   name,
+		"path":   yamlPath,
+		"before": current,
+		"after":  backup,
+		"diff":   unifiedDiff(current, backup),
+	}
+	if readErr != nil {
+		resp["warning"] = fmt.Sprintf("读取当前远程 YAML 失败，已按空文件对比: %v", readErr)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // restoreYamlBackup 恢复快照：apply=false 只写回文件；apply=true 写回后执行部署命令并等待就绪

@@ -174,10 +174,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/config/restore", s.restoreConfig)
 	// 按服务的配置备份：文件名带服务名与版本号，恢复只影响该服务
 	mux.HandleFunc("GET /api/config/app-backups", s.listAppBackups)
+	mux.HandleFunc("GET /api/config/app-backups/diff", s.diffAppBackup)
 	mux.HandleFunc("POST /api/config/app-backups/restore", s.restoreAppBackup)
 	// 远程 YAML 快照：发布前自动保存，可按服务器/应用查看、下载与恢复
 	mux.HandleFunc("GET /api/config/yaml-backups", s.listYamlBackups)
 	mux.HandleFunc("GET /api/config/yaml-backups/download", s.downloadYamlBackup)
+	mux.HandleFunc("GET /api/config/yaml-backups/diff", s.diffYamlBackup)
 	mux.HandleFunc("POST /api/config/yaml-backups/restore", s.restoreYamlBackup)
 	// 本地产物备份：上传覆盖同名旧产物前的本机副本，可列表、下载与手动删除清理
 	mux.HandleFunc("GET /api/config/artifact-backups", s.listArtifactBackups)
@@ -213,6 +215,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/releases/cleanup", s.cleanupReleases)
 	mux.HandleFunc("DELETE /api/releases/{id}", s.deleteRelease)
 	mux.HandleFunc("POST /api/releases/{id}/rollback", s.rollbackRelease)
+	mux.HandleFunc("POST /api/releases/{id}/retry", s.retryRelease)
 	mux.HandleFunc("GET /api/releases/{id}", s.getRelease)
 	mux.HandleFunc("GET /api/releases/{id}/events", s.releaseEvents)
 	mux.HandleFunc("GET /api/releases/{id}/log", s.releaseLog)
@@ -702,6 +705,21 @@ func (s *Server) listAppBackups(w http.ResponseWriter, r *http.Request) {
 		backups = []config.AppBackup{}
 	}
 	writeJSON(w, http.StatusOK, backups)
+}
+
+func (s *Server) diffAppBackup(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	before, after, err := s.cfg.AppBackupDiff(name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":   name,
+		"before": before,
+		"after":  after,
+		"diff":   unifiedDiff(before, after),
+	})
 }
 
 func (s *Server) restoreAppBackup(w http.ResponseWriter, r *http.Request) {
@@ -1657,6 +1675,44 @@ func (s *Server) rollbackRelease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, rel)
+}
+
+func (s *Server) retryRelease(w http.ResponseWriter, r *http.Request) {
+	if !s.requireConn(w) {
+		return
+	}
+	id, ok := releaseID(w, r)
+	if !ok {
+		return
+	}
+	target, err := s.engine.Store.Get(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	app := s.cfg.FindApp(target.App)
+	if app == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("应用 %s 不存在", target.App))
+		return
+	}
+	srv := s.cfg.FindServer(app.ServerID)
+	if srv == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("未找到服务器配置: %s", app.ServerID))
+		return
+	}
+	if !s.requireServerConn(w, srv.ID) {
+		return
+	}
+	rel, err := s.engine.RetryRelease(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+		} else {
+			writeErr(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	writeJSON(w, http.StatusAccepted, rel)

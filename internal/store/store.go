@@ -33,16 +33,17 @@ type Stage struct {
 }
 
 type Release struct {
-	ID         string `json:"id"`
-	App        string `json:"app"`
-	Kind       string `json:"kind"` // deploy | rollback
-	Tag        string `json:"tag"`
-	Image      string `json:"image"` // 实际部署的镜像引用（优先 image@digest）
-	FileName   string `json:"fileName,omitempty"`
-	FileSize   int64  `json:"fileSize,omitempty"`
-	FileSHA256 string `json:"fileSha256,omitempty"`
-	Force      bool   `json:"force"` // 是否为覆盖已有版本
-	Operator   string `json:"operator"`
+	ID           string `json:"id"`
+	App          string `json:"app"`
+	Kind         string `json:"kind"` // deploy | rollback
+	Tag          string `json:"tag"`
+	Image        string `json:"image"` // 实际部署的镜像引用（优先 image@digest）
+	FileName     string `json:"fileName,omitempty"`
+	FileSize     int64  `json:"fileSize,omitempty"`
+	FileSHA256   string `json:"fileSha256,omitempty"`
+	ArtifactPath string `json:"artifactPath,omitempty"` // 本地产物路径，仅用于失败阶段重试
+	Force        bool   `json:"force"`                  // 是否为覆盖已有版本
+	Operator     string `json:"operator"`
 	// OperatorIP 发起本次发布的来源 IP（页面只允许本机访问，通常为 127.0.0.1/::1）
 	OperatorIP string `json:"operatorIp,omitempty"`
 	Remark     string `json:"remark"`

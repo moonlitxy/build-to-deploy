@@ -669,23 +669,24 @@ func (e *Engine) startDeploy(parent context.Context, req StartRequest) (*store.R
 	}
 
 	rel := &store.Release{
-		ID:         relID,
-		App:        app.ID,
-		Kind:       "deploy",
-		Tag:        req.Tag,
-		Image:      fmt.Sprintf("%s:%s", app.Image, req.Tag),
-		FileName:   fileName,
-		FileSize:   fileSize,
-		FileSHA256: fileSHA256,
-		Force:      req.Force && len(pre.Conflicts) > 0,
-		Operator:   srv.User + "@" + srv.Host,
-		OperatorIP: req.ClientIP,
-		Remark:     req.Remark,
-		PrevImage:  pre.Current,
-		Mode:       app.DeployMode,
-		Status:     store.StatusRunning,
-		CreatedAt:  time.Now(),
-		Stages:     stages,
+		ID:           relID,
+		App:          app.ID,
+		Kind:         "deploy",
+		Tag:          req.Tag,
+		Image:        fmt.Sprintf("%s:%s", app.Image, req.Tag),
+		FileName:     fileName,
+		FileSize:     fileSize,
+		FileSHA256:   fileSHA256,
+		ArtifactPath: localArtifact,
+		Force:        req.Force && len(pre.Conflicts) > 0,
+		Operator:     srv.User + "@" + srv.Host,
+		OperatorIP:   req.ClientIP,
+		Remark:       req.Remark,
+		PrevImage:    pre.Current,
+		Mode:         app.DeployMode,
+		Status:       store.StatusRunning,
+		CreatedAt:    time.Now(),
+		Stages:       stages,
 	}
 
 	if err := e.Store.Add(rel); err != nil {
@@ -867,6 +868,7 @@ type pipelineRunner struct {
 	noReuse       bool // 用户明确要求重新构建：不复用内容相同的已有镜像
 	keepSameImage string
 	precheck      *PrecheckResult
+	retryFrom     string
 }
 
 func (r *pipelineRunner) update(fn func(rel *store.Release)) {
@@ -1105,6 +1107,40 @@ func runLocalCommand(ctx context.Context, workDir, cmdStr string, w io.Writer) e
 	return c.Run()
 }
 
+func stageOrder(name string) int {
+	switch name {
+	case "local_build":
+		return 0
+	case "validate":
+		return 1
+	case "upload":
+		return 2
+	case "verify":
+		return 3
+	case "sync":
+		return 4
+	case "build":
+		return 5
+	case "consistency":
+		return 6
+	case "push":
+		return 7
+	case "deploy":
+		return 8
+	case "rollout":
+		return 9
+	default:
+		return 100
+	}
+}
+
+func (r *pipelineRunner) shouldRun(stage string) bool {
+	if r.retryFrom == "" {
+		return true
+	}
+	return stageOrder(stage) >= stageOrder(r.retryFrom)
+}
+
 func (r *pipelineRunner) run() error {
 	r.hub.Logf(fmt.Sprintf("==> 开始发布应用: %s [版本: %s]", r.app.Name, r.rel.Tag))
 	r.hub.Logf(fmt.Sprintf("==> 目标服务器: %s@%s:%d", r.srv.User, r.srv.Host, r.srv.Port))
@@ -1119,7 +1155,7 @@ func (r *pipelineRunner) run() error {
 	}
 
 	// 0. 本地一键编译阶段（当开启本地编译时）
-	if r.runLocalBuild {
+	if r.runLocalBuild && r.shouldRun("local_build") {
 		if err := r.stage("local_build", func(w io.Writer) error {
 			cmd, err := r.renderCmd(r.app.LocalBuildCmd)
 			if err != nil {
@@ -1159,67 +1195,71 @@ func (r *pipelineRunner) run() error {
 	}
 
 	// 1. 校验产物并计算构建输入指纹（产物内容 + 构建上下文）：与历史版本相同即"换了 Tag 的同一个镜像"
-	if err := r.stage("validate", func(w io.Writer) error {
-		if err := validateArtifact(w, r.app.Type, r.rel.FileName, r.artifact); err != nil {
+	if r.shouldRun("validate") {
+		if err := r.stage("validate", func(w io.Writer) error {
+			if err := validateArtifact(w, r.app.Type, r.rel.FileName, r.artifact); err != nil {
+				return err
+			}
+			spec := r.buildSpec(w)
+			if spec == nil {
+				return nil
+			}
+			if r.rel.FileSHA256 == "" {
+				fmt.Fprintln(w, "[警告] 产物摘要未知，跳过镜像内容重复检测")
+				return nil
+			}
+			fp, skipped, err := r.engine.fingerprintSpec(spec, r.rel.FileSHA256)
+			if err != nil {
+				return err
+			}
+			r.update(func(rel *store.Release) { rel.ImageFP = fp })
+			r.rel.ImageFP = fp
+			fmt.Fprintf(w, "构建输入指纹: %s (产物 SHA256: %s)\n", buildstage.Short(fp, 12), buildstage.Short(r.rel.FileSHA256, 12))
+			if skipped > 0 {
+				fmt.Fprintf(w, "[警告] 构建命令中有 %d 处输入无法静态解析（通配符 / --build-arg 等），镜像内容比对可能不完整\n", skipped)
+			}
+			// 产物内容与历史版本相同：即使换了 Tag、换了文件名，构建出的镜像也是同一个。
+			// 这里只按产物 SHA256 判断，不依赖构建命令能否静态解析，因此改名换 Tag 也绕不过去。
+			if prev := r.engine.Store.FindByFileSHA256(r.app.ID, r.rel.FileSHA256); prev != nil {
+				fmt.Fprintf(w, "[警告] 本次本地产物与已发布版本 %s 的产物内容完全相同（产物 SHA256: %s）：即使换 Tag 或换文件名，构建出的镜像仍然是同一个\n",
+					prev.Tag, buildstage.Short(r.rel.FileSHA256, 12))
+				r.update(func(rel *store.Release) { rel.DuplicateOf = prev.ID })
+				r.rel.DuplicateOf = prev.ID
+			}
+			if prev := r.engine.Store.FindFingerprint(r.app.ID, fp); prev != nil {
+				fmt.Fprintf(w, "[警告] 本次产物与构建上下文和已发布版本 %s 完全相同：构建出的镜像内容与它一致，本 Tag 只是同一个镜像的另一个名字\n", prev.Tag)
+			} else if !spec.Tagged {
+				fmt.Fprintln(w, "[警告] 构建命令不引用 {{.Tag}}，本次与任何 Tag 构建出的镜像内容都相同")
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		spec := r.buildSpec(w)
-		if spec == nil {
-			return nil
-		}
-		if r.rel.FileSHA256 == "" {
-			fmt.Fprintln(w, "[警告] 产物摘要未知，跳过镜像内容重复检测")
-			return nil
-		}
-		fp, skipped, err := r.engine.fingerprintSpec(spec, r.rel.FileSHA256)
-		if err != nil {
-			return err
-		}
-		r.update(func(rel *store.Release) { rel.ImageFP = fp })
-		r.rel.ImageFP = fp
-		fmt.Fprintf(w, "构建输入指纹: %s (产物 SHA256: %s)\n", buildstage.Short(fp, 12), buildstage.Short(r.rel.FileSHA256, 12))
-		if skipped > 0 {
-			fmt.Fprintf(w, "[警告] 构建命令中有 %d 处输入无法静态解析（通配符 / --build-arg 等），镜像内容比对可能不完整\n", skipped)
-		}
-		// 产物内容与历史版本相同：即使换了 Tag、换了文件名，构建出的镜像也是同一个。
-		// 这里只按产物 SHA256 判断，不依赖构建命令能否静态解析，因此改名换 Tag 也绕不过去。
-		if prev := r.engine.Store.FindByFileSHA256(r.app.ID, r.rel.FileSHA256); prev != nil {
-			fmt.Fprintf(w, "[警告] 本次本地产物与已发布版本 %s 的产物内容完全相同（产物 SHA256: %s）：即使换 Tag 或换文件名，构建出的镜像仍然是同一个\n",
-				prev.Tag, buildstage.Short(r.rel.FileSHA256, 12))
-			r.update(func(rel *store.Release) { rel.DuplicateOf = prev.ID })
-			r.rel.DuplicateOf = prev.ID
-		}
-		if prev := r.engine.Store.FindFingerprint(r.app.ID, fp); prev != nil {
-			fmt.Fprintf(w, "[警告] 本次产物与构建上下文和已发布版本 %s 完全相同：构建出的镜像内容与它一致，本 Tag 只是同一个镜像的另一个名字\n", prev.Tag)
-		} else if !spec.Tagged {
-			fmt.Fprintln(w, "[警告] 构建命令不引用 {{.Tag}}，本次与任何 Tag 构建出的镜像内容都相同")
-		}
-		return nil
-	}); err != nil {
-		return err
 	}
 
 	// 2. 上传到服务器产物目录
 	remoteArtifactPath := fmt.Sprintf("%s/%s", r.app.ArtifactDir, r.rel.FileName)
-	if err := r.stage("upload", func(w io.Writer) error {
-		// 同名旧产物必须先备份（服务器端强制重命名，按开关另存本地副本），再上传新产物
-		if err := r.backupExistingRemoteArtifact(w, remoteArtifactPath); err != nil {
+	if r.shouldRun("upload") {
+		if err := r.stage("upload", func(w io.Writer) error {
+			// 同名旧产物必须先备份（服务器端强制重命名，按开关另存本地副本），再上传新产物
+			if err := r.backupExistingRemoteArtifact(w, remoteArtifactPath); err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "正在通过 SFTP 上传到远程服务器: %s ...\n", remoteArtifactPath)
+			return r.engine.SSH.UploadFile(r.ctx, r.srv, r.artifact, remoteArtifactPath, func(up, total int64) {
+				pct := float64(up) / float64(total) * 100
+				if up%int64(1024*1024*2) == 0 || up == total {
+					fmt.Fprintf(w, "上传进度: %.1f%% (%d/%d bytes)\n", pct, up, total)
+				}
+			})
+		}); err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "正在通过 SFTP 上传到远程服务器: %s ...\n", remoteArtifactPath)
-		return r.engine.SSH.UploadFile(r.ctx, r.srv, r.artifact, remoteArtifactPath, func(up, total int64) {
-			pct := float64(up) / float64(total) * 100
-			if up%int64(1024*1024*2) == 0 || up == total {
-				fmt.Fprintf(w, "上传进度: %.1f%% (%d/%d bytes)\n", pct, up, total)
-			}
-		})
-	}); err != nil {
-		return err
 	}
 
 	// 2.5 校验远端产物与本地一致：多个应用可能共用同一个产物目录，文件名也可能恰好相同，
 	// 上传后若远端文件不是本次上传的内容（被并发覆盖），Continue 构建会用到错误产物，必须在同步前拦住。
-	if r.rel.FileSHA256 != "" {
+	if r.shouldRun("verify") && r.rel.FileSHA256 != "" {
 		if err := r.stage("verify", func(w io.Writer) error {
 			return r.verifyRemoteArtifact(w, remoteArtifactPath)
 		}); err != nil {
@@ -1228,46 +1268,52 @@ func (r *pipelineRunner) run() error {
 	}
 
 	// 3. 准备构建上下文（将产物拷贝或解压至 BuildDir）
-	if err := r.stage("sync", func(w io.Writer) error {
-		if r.app.Type == config.TypeWeb {
-			distName := r.app.WebDistDirOrDefault()
-			distDir := path.Join(r.app.BuildDir, distName)
-			cmd, err := webbundle.ExtractCommand(remoteArtifactPath, r.app.BuildDir, distName)
-			if err != nil {
-				return err
+	if r.shouldRun("sync") {
+		if err := r.stage("sync", func(w io.Writer) error {
+			if r.app.Type == config.TypeWeb {
+				distName := r.app.WebDistDirOrDefault()
+				distDir := path.Join(r.app.BuildDir, distName)
+				cmd, err := webbundle.ExtractCommand(remoteArtifactPath, r.app.BuildDir, distName)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(w, "解压前端压缩包: %s -> %s\n", remoteArtifactPath, distDir)
+				fmt.Fprintf(w, "$ %s\n", cmd)
+				return r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w)
 			}
-			fmt.Fprintf(w, "解压前端压缩包: %s -> %s\n", remoteArtifactPath, distDir)
-			fmt.Fprintf(w, "$ %s\n", cmd)
-			return r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w)
+			targetName := templates.ArtifactName(r.app.Type)
+			syncCmd := fmt.Sprintf("mkdir -p %s && cp -f %s %s/%s", shellQuote(r.app.BuildDir), shellQuote(remoteArtifactPath), shellQuote(r.app.BuildDir), shellQuote(targetName))
+			// go 二进制补齐可执行权限，避免用户 Dockerfile 只写 COPY 时镜像内无法启动
+			if r.app.Type == "go" || r.app.Type == "binary" {
+				syncCmd += fmt.Sprintf(" && chmod +x %s", shellQuote(r.app.BuildDir+"/"+targetName))
+			}
+			return r.engine.SSH.RunCommand(r.ctx, r.srv, syncCmd, w)
+		}); err != nil {
+			return err
 		}
-		targetName := templates.ArtifactName(r.app.Type)
-		syncCmd := fmt.Sprintf("mkdir -p %s && cp -f %s %s/%s", shellQuote(r.app.BuildDir), shellQuote(remoteArtifactPath), shellQuote(r.app.BuildDir), shellQuote(targetName))
-		// go 二进制补齐可执行权限，避免用户 Dockerfile 只写 COPY 时镜像内无法启动
-		if r.app.Type == "go" || r.app.Type == "binary" {
-			syncCmd += fmt.Sprintf(" && chmod +x %s", shellQuote(r.app.BuildDir+"/"+targetName))
-		}
-		return r.engine.SSH.RunCommand(r.ctx, r.srv, syncCmd, w)
-	}); err != nil {
-		return err
 	}
 
 	// 4. 执行镜像构建（或复用内容相同的已有镜像）
 	built := false
-	if err := r.stage("build", func(w io.Writer) error {
-		var err error
-		built, err = r.runBuildStage(w)
-		return err
-	}); err != nil {
-		return err
+	if r.shouldRun("build") {
+		if err := r.stage("build", func(w io.Writer) error {
+			var err error
+			built, err = r.runBuildStage(w)
+			return err
+		}); err != nil {
+			return err
+		}
 	}
 
 	// 4.5 部署前确认：以镜像内容摘要（而不是产物哈希）判断本次是否真的改变了线上镜像。
 	// 重复时中止并等待用户确认（记录状态 needs_confirm），确认后由 ResumeRelease 从 runFromDeploy 继续。
-	if err := r.confirmBeforeDeploy(built); err != nil {
-		return err
+	if r.shouldRun("consistency") {
+		if err := r.confirmBeforeDeploy(built); err != nil {
+			return err
+		}
 	}
 
-	return r.runFromDeploy()
+	return r.runFromDeployStart(r.retryFrom)
 }
 
 // confirmBeforeDeploy 部署前的一致性确认（两种形态口径一致，都在改动线上之前执行）。
@@ -1291,8 +1337,16 @@ func (r *pipelineRunner) confirmBeforeDeploy(built bool) error {
 // runFromDeploy 推送、部署与就绪等待。首次执行与"重复确认后继续"共用这一段：
 // 继续时不需要重新上传、重新构建，直接用记录里已构建好的镜像。
 func (r *pipelineRunner) runFromDeploy() error {
+	return r.runFromDeployStart("")
+}
+
+func (r *pipelineRunner) runFromDeployStart(startAt string) error {
+	order := 0
+	if startAt != "" {
+		order = stageOrder(startAt)
+	}
 	// 5. 推送镜像（如果有配置 pushCmd）
-	if strings.TrimSpace(r.app.PushCmd) != "" {
+	if order <= stageOrder("push") && strings.TrimSpace(r.app.PushCmd) != "" {
 		if err := r.stage("push", func(w io.Writer) error {
 			cmd, err := r.renderCmd(r.app.PushCmd)
 			if err != nil {
@@ -1306,44 +1360,52 @@ func (r *pipelineRunner) runFromDeploy() error {
 
 	// 6. 执行部署：K8s 形态改写 YAML 后 kubectl apply；Docker 形态直接 docker rm/run 单容器
 	if r.app.DeployMode == config.DeployModeDocker {
-		if err := r.stage("deploy", func(w io.Writer) error {
-			return r.deployDocker(w, r.rel.Image)
-		}); err != nil {
-			r.tryAutoRollback(err, "容器启动命令执行失败")
-			return err
+		if order <= stageOrder("deploy") {
+			if err := r.stage("deploy", func(w io.Writer) error {
+				return r.deployDocker(w, r.rel.Image)
+			}); err != nil {
+				r.tryAutoRollback(err, "容器启动命令执行失败")
+				return err
+			}
 		}
 		// 7. 等待容器进入 running 并（可选）健康检查通过
-		if err := r.stage("rollout", func(w io.Writer) error {
-			return r.awaitDocker(w)
-		}); err != nil {
-			r.tryAutoRollback(err, "容器未就绪")
-			return err
+		if order <= stageOrder("rollout") {
+			if err := r.stage("rollout", func(w io.Writer) error {
+				return r.awaitDocker(w)
+			}); err != nil {
+				r.tryAutoRollback(err, "容器未就绪")
+				return err
+			}
 		}
 		return nil
 	}
 
 	// 6. 执行 K8s 部署（先修改远程独立 YAML 文件中的镜像版本并持久化保存，再执行 kubectl apply）
-	if err := r.stage("deploy", func(w io.Writer) error {
-		if err := r.updateRemoteK8sYamlImage(w, r.rel.Image); err != nil {
+	if order <= stageOrder("deploy") {
+		if err := r.stage("deploy", func(w io.Writer) error {
+			if err := r.updateRemoteK8sYamlImage(w, r.rel.Image); err != nil {
+				return err
+			}
+			cmd, err := r.renderCmd(r.app.DeployCmd)
+			if err != nil {
+				return fmt.Errorf("渲染部署命令失败: %w", err)
+			}
+			return r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w)
+		}); err != nil {
+			// 部署命令本身失败时，YAML 已持久化为新版本，同样需要回退，避免下次 apply 把坏版本推上去
+			r.tryAutoRollback(err, "部署命令执行失败")
 			return err
 		}
-		cmd, err := r.renderCmd(r.app.DeployCmd)
-		if err != nil {
-			return fmt.Errorf("渲染部署命令失败: %w", err)
-		}
-		return r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w)
-	}); err != nil {
-		// 部署命令本身失败时，YAML 已持久化为新版本，同样需要回退，避免下次 apply 把坏版本推上去
-		r.tryAutoRollback(err, "部署命令执行失败")
-		return err
 	}
 
 	// 7. 等待 Pod 滚动就绪
-	if err := r.stage("rollout", func(w io.Writer) error {
-		return r.engine.Kube.RolloutStatus(r.ctx, w, r.srv, r.app.Namespace, r.app.Deployment, r.app.RolloutTimeout)
-	}); err != nil {
-		r.tryAutoRollback(err, "服务部署未就绪")
-		return err
+	if order <= stageOrder("rollout") {
+		if err := r.stage("rollout", func(w io.Writer) error {
+			return r.engine.Kube.RolloutStatus(r.ctx, w, r.srv, r.app.Namespace, r.app.Deployment, r.app.RolloutTimeout)
+		}); err != nil {
+			r.tryAutoRollback(err, "服务部署未就绪")
+			return err
+		}
 	}
 
 	return nil
@@ -2171,6 +2233,154 @@ func (e *Engine) ResumeRelease(id, imageSummary string) (*store.Release, error) 
 		e.dropHub(rel.ID)
 	}()
 	return rel, nil
+}
+
+func failedReleaseStage(rel *store.Release) string {
+	for _, stage := range rel.Stages {
+		if stage.Status == store.StatusFailed {
+			return stage.Name
+		}
+	}
+	return ""
+}
+
+func retryStartStage(stage string) string {
+	switch stage {
+	case "local_build", "validate", "upload", "sync", "build", "push", "deploy", "rollout":
+		return stage
+	case "verify":
+		// 远端校验失败通常意味着文件不完整，必须从重新上传开始。
+		return "upload"
+	default:
+		return ""
+	}
+}
+
+// RetryRelease 从失败阶段继续同一条发布记录：已成功阶段不重复执行，日志追加保留。
+func (e *Engine) RetryRelease(id string) (*store.Release, error) {
+	rel, err := e.Store.Get(id)
+	if err != nil {
+		return nil, fmt.Errorf("未找到发布记录: %w", err)
+	}
+	if rel.Kind != "deploy" {
+		return nil, errors.New("只有普通发布任务支持失败步骤重试")
+	}
+	if rel.Status != store.StatusFailed {
+		return nil, fmt.Errorf("当前状态 %s 不允许重试，只有失败记录可以重试", rel.Status)
+	}
+	app := e.Cfg.FindApp(rel.App)
+	if app == nil {
+		return nil, fmt.Errorf("应用 %s 不存在", rel.App)
+	}
+	if err := validateAppForPipeline(app); err != nil {
+		return nil, err
+	}
+	if rel.Image != fmt.Sprintf("%s:%s", app.Image, rel.Tag) || !config.TagRe.MatchString(rel.Tag) {
+		return nil, fmt.Errorf("发布记录中的镜像 %q 与应用 %s 当前配置不一致，请重新发布", rel.Image, app.ID)
+	}
+	srv := e.Cfg.FindServer(app.ServerID)
+	if srv == nil {
+		return nil, fmt.Errorf("未找到服务器配置: %s", app.ServerID)
+	}
+	stage := failedReleaseStage(rel)
+	startAt := retryStartStage(stage)
+	if startAt == "" {
+		return nil, fmt.Errorf("未找到可重试的失败阶段（原阶段: %s）", stage)
+	}
+
+	artifact := rel.ArtifactPath
+	if startAt == "local_build" {
+		artifact = app.ResolveLocalArtifactPath()
+		if artifact == "" {
+			return nil, errors.New("应用未配置本地产物路径，无法重试本地编译阶段")
+		}
+	} else if startAt == "validate" || startAt == "upload" {
+		if artifact == "" {
+			return nil, errors.New("发布记录缺少本地产物路径，无法从该阶段重试，请重新发布")
+		}
+		if _, err := os.Stat(artifact); err != nil {
+			return nil, fmt.Errorf("本地产物已不存在（%s），无法重试，请重新上传或重新编译", artifact)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &activeRun{releaseID: rel.ID, cancel: cancel}
+	e.mu.Lock()
+	if r, ok := e.running[app.ID]; ok {
+		e.mu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("应用 %s 正在发布中 (%s)，请稍候", app.Name, r.releaseID)
+	}
+	e.running[app.ID] = run
+	e.mu.Unlock()
+
+	ok := false
+	defer func() {
+		if !ok {
+			cancel()
+			e.releaseRun(app.ID, run.releaseID)
+		}
+	}()
+
+	pre := &PrecheckResult{Conflicts: []Conflict{}, Warnings: []string{}}
+	if stageOrder(startAt) <= stageOrder("build") {
+		pctx, pcancel := context.WithTimeout(context.Background(), 60*time.Second)
+		if got, preErr := e.Precheck(pctx, app, rel.Tag); preErr == nil {
+			pre = got
+			pre.Conflicts = nil
+		}
+		pcancel()
+	}
+
+	updated, err := e.Store.Update(rel.ID, func(r *store.Release) {
+		r.Status = store.StatusRunning
+		r.Error = ""
+		r.FinishedAt = nil
+		r.TargetSummary = ""
+		if pre.Current != "" {
+			r.PrevImage = pre.Current
+		}
+		for i := range r.Stages {
+			if stageOrder(r.Stages[i].Name) >= stageOrder(startAt) {
+				r.Stages[i].Status = store.StatusPending
+				r.Stages[i].StartedAt = nil
+				r.Stages[i].FinishedAt = nil
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	hub := newHub(e.LogPath(rel.ID))
+	hub.Logf(fmt.Sprintf("==> 从失败阶段重试: %s（原失败阶段: %s）", startAt, stage))
+	e.mu.Lock()
+	e.hubs[rel.ID] = hub
+	e.mu.Unlock()
+	ok = true
+
+	go func() {
+		defer cancel()
+		defer e.releaseRun(app.ID, run.releaseID)
+		cur, _ := e.Store.Get(rel.ID)
+		runner := &pipelineRunner{
+			engine:        e,
+			ctx:           ctx,
+			rel:           cur,
+			app:           app,
+			srv:           srv,
+			hub:           hub,
+			artifact:      artifact,
+			runLocalBuild: startAt == "local_build",
+			retryFrom:     startAt,
+			precheck:      pre,
+		}
+		err := runner.run()
+		runner.finish(err)
+		hub.Close()
+		e.dropHub(rel.ID)
+	}()
+	return updated, nil
 }
 
 func (e *Engine) Hub(id string) *Hub {

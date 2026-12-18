@@ -28,17 +28,18 @@ var (
 
 // scriptedRunner 按命令关键字返回预设输出，并记录执行过的命令
 type scriptedRunner struct {
-	mu        sync.Mutex
-	cmds      []string
-	rules     []scriptRule
-	first     []scriptRule
-	runErr    error
-	execErr   error
-	files     map[string]string
-	uploads   int
-	existing  map[string]bool
-	existsFn  func(string) bool
-	downloads []string
+	mu             sync.Mutex
+	cmds           []string
+	rules          []scriptRule
+	first          []scriptRule
+	runErr         error
+	runErrContains string
+	execErr        error
+	files          map[string]string
+	uploads        int
+	existing       map[string]bool
+	existsFn       func(string) bool
+	downloads      []string
 }
 
 type scriptRule struct {
@@ -50,6 +51,9 @@ func (s *scriptedRunner) RunCommand(ctx context.Context, srv *sshpool.ServerConf
 	s.mu.Lock()
 	s.cmds = append(s.cmds, cmd)
 	err := s.runErr
+	if err == nil && s.runErrContains != "" && strings.Contains(cmd, s.runErrContains) {
+		err = errors.New("injected run command failure")
+	}
 	s.mu.Unlock()
 	io.WriteString(w, "[run] "+cmd+"\n")
 	return err
@@ -552,6 +556,50 @@ func TestPEngineRunLocalCommandAndFileSHA(t *testing.T) {
 	if _, _, _, err := pipeline.FileStatAndSHA256ForTest(dir); err == nil {
 		t.Fatal("目录应报错")
 	}
+}
+
+func TestPipelineRetryFromFailedBuildStage(t *testing.T) {
+	eng, _, st, fake, _ := newScriptedEnv(t, config.DeployModeK8s)
+	addPassingDeployRules(fake)
+	fake.runErrContains = "docker build"
+
+	rel, err := eng.StartDeploy(pipeline.StartRequest{AppID: "demo", Tag: "v2.0.0", UseLocalArtifact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitDoneStrict(t, st, rel.ID)
+	if done.Status != store.StatusFailed {
+		t.Fatalf("首次发布应失败: %s %s", done.Status, done.Error)
+	}
+	if stage := failedReleaseStageForTest(done); stage != "build" {
+		t.Fatalf("失败阶段应为 build，实际 %q", stage)
+	}
+
+	fake.mu.Lock()
+	fake.runErrContains = ""
+	fake.mu.Unlock()
+	if _, err := eng.RetryRelease(rel.ID); err != nil {
+		t.Fatalf("从构建阶段重试失败: %v", err)
+	}
+	done = waitDoneStrict(t, st, rel.ID)
+	if done.Status != store.StatusSuccess {
+		t.Fatalf("重试后应成功: %s %s\n%s", done.Status, done.Error, readLogFile(t, eng, rel.ID))
+	}
+	fake.mu.Lock()
+	uploads := fake.uploads
+	fake.mu.Unlock()
+	if uploads != 1 {
+		t.Fatalf("从构建阶段重试不应重新上传产物，实际上传次数 = %d", uploads)
+	}
+}
+
+func failedReleaseStageForTest(rel *store.Release) string {
+	for _, stage := range rel.Stages {
+		if stage.Status == store.StatusFailed {
+			return stage.Name
+		}
+	}
+	return ""
 }
 
 func readLogFile(t *testing.T, eng *pipeline.Engine, id string) string {
