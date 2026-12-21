@@ -42,6 +42,7 @@ type Release struct {
 	FileSize     int64  `json:"fileSize,omitempty"`
 	FileSHA256   string `json:"fileSha256,omitempty"`
 	ArtifactPath string `json:"artifactPath,omitempty"` // 本地产物路径，仅用于失败阶段重试
+	ArtifactKind string `json:"artifactKind,omitempty"` // file | dir，目录直传时用于上传、校验与同步分支
 	Force        bool   `json:"force"`                  // 是否为覆盖已有版本
 	Operator     string `json:"operator"`
 	// OperatorIP 发起本次发布的来源 IP（页面只允许本机访问，通常为 127.0.0.1/::1）

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"build-to-deploy/internal/sshpool"
 	"gopkg.in/yaml.v3"
@@ -72,6 +73,13 @@ type AppConfig struct {
 	// 压缩包原样解压到这里，用户 Dockerfile 用 COPY <WebDistDir> ... 引用。
 	WebDistDir string `yaml:"webDistDir" json:"webDistDir"`
 
+	// WebUploadMode 前端产物上传方式：archive（构建后压缩上传，默认）或 dir（目录直传，不压缩）。
+	WebUploadMode string `yaml:"webUploadMode" json:"webUploadMode"`
+	// WebArchivePath 本地压缩包路径（相对 LocalProjectDir 或绝对路径），仅 archive 模式使用。
+	WebArchivePath string `yaml:"webArchivePath" json:"webArchivePath"`
+	// WebCompressCmd 本地压缩命令模板，仅 archive 模式使用。
+	WebCompressCmd string `yaml:"webCompressCmd" json:"webCompressCmd"`
+
 	// LocalBackup 覆盖服务器同名旧产物 / 改写远程 YAML 前，是否同时在本机保存一份旧文件备份。
 	// nil（旧配置未写）视为开启；服务器端的备份始终执行，不受此开关影响。
 	LocalBackup *bool `yaml:"localBackup,omitempty" json:"localBackup,omitempty"`
@@ -93,6 +101,12 @@ const (
 
 // TypeWeb 前端静态压缩包类型
 const TypeWeb = "web"
+
+// 前端产物上传方式
+const (
+	WebUploadModeArchive = "archive"
+	WebUploadModeDir     = "dir"
+)
 
 var (
 	// DockerNameRe 容器名：与 docker 的容器名规则一致
@@ -163,6 +177,15 @@ func ValidateApp(a *AppConfig) error {
 	if a.WebDistDir == "." || a.WebDistDir == ".." ||
 		(a.WebDistDir != "" && !WebDistDirRe.MatchString(a.WebDistDir)) {
 		return fmt.Errorf("前端解压目录只能是构建目录下的单层目录名，只允许字母、数字、. _ - (当前: %q)", a.WebDistDir)
+	}
+	if a.WebUploadMode != "" && a.WebUploadMode != WebUploadModeArchive && a.WebUploadMode != WebUploadModeDir {
+		return fmt.Errorf("前端上传方式只能是 archive（压缩包）或 dir（目录直传） (当前: %q)", a.WebUploadMode)
+	}
+	if strings.ContainsFunc(a.WebArchivePath, unicode.IsControl) {
+		return fmt.Errorf("前端压缩包路径不能包含控制字符")
+	}
+	if strings.ContainsRune(a.WebCompressCmd, 0) {
+		return fmt.Errorf("前端压缩命令不能包含 NUL 字符")
 	}
 	if a.Namespace != "" && !k8sNameRe.MatchString(a.Namespace) {
 		return fmt.Errorf("命名空间不合法 (当前: %q)", a.Namespace)
@@ -339,6 +362,9 @@ func normalizeApp(app *AppConfig) {
 	// 若在这里补成 "jar" 会改为 "app.jar"，静默破坏用户 Dockerfile 的 COPY app。
 	if app.Type == TypeWeb && strings.TrimSpace(app.WebDistDir) == "" {
 		app.WebDistDir = "dist"
+	}
+	if app.Type == TypeWeb && strings.TrimSpace(app.WebUploadMode) == "" {
+		app.WebUploadMode = WebUploadModeArchive
 	}
 	if app.ID == "" {
 		app.ID = app.Name
@@ -994,6 +1020,14 @@ func (a *AppConfig) WebDistDirOrDefault() string {
 		return "dist"
 	}
 	return a.WebDistDir
+}
+
+// WebUploadModeOrDefault 返回前端产物上传方式；未配置时保持旧行为：压缩包上传。
+func (a *AppConfig) WebUploadModeOrDefault() string {
+	if a == nil || strings.TrimSpace(a.WebUploadMode) == "" {
+		return WebUploadModeArchive
+	}
+	return strings.TrimSpace(a.WebUploadMode)
 }
 
 // LocalBackupEnabled 返回是否同时在本地保存旧文件备份；未配置时默认开启。

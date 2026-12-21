@@ -529,7 +529,7 @@ async function inspectLocalArtifact(appId) {
 
   if (info.exists) {
     quickBox.classList.remove('missing');
-    badgeEl.textContent = `已就绪 · ${fmtSize(info.size)} (${fmtTime(info.modTime)})`;
+    badgeEl.textContent = `已就绪 · ${info.isDir ? '目录 ' : ''}${fmtSize(info.size)} (${fmtTime(info.modTime)})`;
     checkEl.disabled = false;
     const savedPref = state.prefs.useDefaultArtifactByApp[appId];
     if (!state.selectedFile) {
@@ -537,7 +537,8 @@ async function inspectLocalArtifact(appId) {
     }
   } else {
     quickBox.classList.add('missing');
-    badgeEl.textContent = '本地暂未生成此文件';
+    const app = state.apps.find((a) => a.id === appId);
+    badgeEl.textContent = app && app.type === 'web' ? '本地暂未生成此目录' : '本地暂未生成此文件';
     checkEl.checked = false;
     checkEl.disabled = true;
   }
@@ -881,7 +882,9 @@ function setupButtons() {
       const origText = btn.textContent;
       btn.textContent = '选择中...';
       btn.disabled = true;
-      const picked = await pickLocalPath('file', `请选择 ${app.name} 的本地编译产物文件`);
+      const isWeb = app.type === 'web';
+      const picked = await pickLocalPath(isWeb ? 'dir' : 'file',
+        isWeb ? `请选择 ${app.name} 的前端构建输出目录` : `请选择 ${app.name} 的本地编译产物文件`);
       btn.textContent = origText;
       btn.disabled = false;
       if (!picked) return;
@@ -925,11 +928,16 @@ function setupButtons() {
   if ($('pickArtifactFileBtn')) {
     $('pickArtifactFileBtn').addEventListener('click', async () => {
       const btn = $('pickArtifactFileBtn');
-      const orig = btn.textContent;
-      btn.textContent = '打开中...';
+      const labelEl = $('pickArtifactBtnText');
+      const orig = labelEl ? labelEl.textContent : btn.textContent;
+      if (labelEl) labelEl.textContent = '打开中...';
+      else btn.textContent = '打开中...';
       btn.disabled = true;
-      const picked = await pickLocalPath('file', '请选择本地编译产出文件 (.jar / .tar.gz / .zip)');
-      btn.textContent = orig;
+      const isWeb = $('editAppType').value === 'web';
+      const picked = await pickLocalPath(isWeb ? 'dir' : 'file',
+        isWeb ? '请选择前端构建输出目录 (如 dist)' : '请选择本地编译产出文件 (.jar / .tar.gz / .zip)');
+      if (labelEl) labelEl.textContent = orig;
+      else btn.textContent = orig;
       btn.disabled = false;
       if (picked) {
         $('editAppLocalArtifactPath').value = picked;
@@ -1011,6 +1019,9 @@ function setupButtons() {
   $('saveAppBtn').addEventListener('click', saveApp);
   if ($('editAppDeployMode')) $('editAppDeployMode').addEventListener('change', toggleDockerConfigBox);
   if ($('editAppType')) $('editAppType').addEventListener('change', toggleWebDistDir);
+  if ($('editAppWebUploadMode')) $('editAppWebUploadMode').addEventListener('change', toggleWebModeFields);
+  if ($('tplWebCompressTarBtn')) $('tplWebCompressTarBtn').addEventListener('click', () => fillWebCompressPreset('tar.gz'));
+  if ($('tplWebCompressZipBtn')) $('tplWebCompressZipBtn').addEventListener('click', () => fillWebCompressPreset('zip'));
   if ($('editAppDockerContainer')) {
     $('editAppDockerContainer').addEventListener('input', (e) => {
       e.target.dataset.manual = '1';
@@ -1129,7 +1140,10 @@ function renderDeployConfirmSummary(app, tag, isLocalBuild, useDefaultArtifact) 
   const serverText = srv ? `${srv.name} (${srv.user}@${srv.host}:${srv.port || 22})` : app.serverId;
   let artifactText = '-';
   if (isLocalBuild) {
-    artifactText = `本地编译：${app.localBuildCmd || '-'} → ${app.localArtifactPath || '-'}`;
+    const webMode = app.type === 'web'
+      ? (app.webUploadMode === 'dir' ? '（目录直传，不压缩）' : '（构建后压缩上传）')
+      : '';
+    artifactText = `本地编译：${app.localBuildCmd || '-'} → ${app.localArtifactPath || '-'}${webMode}`;
   } else if (state.selectedFile) {
     artifactText = `手动选择：${state.selectedFile.name} (${fmtSize(state.selectedFile.size)})`;
   } else if (useDefaultArtifact) {
@@ -1688,9 +1702,20 @@ function renderStages(stages) {
 
 function appendLog(line) {
   const consoleEl = $('logConsole');
-  const div = document.createElement('div');
+  const isProgress = /^上传进度[:：]/.test(line);
+  let div = null;
+  if (isProgress) {
+    const last = consoleEl.lastElementChild;
+    if (last && last.dataset.logKind === 'upload-progress') {
+      div = last;
+    }
+  }
+  if (!div) {
+    div = document.createElement('div');
+    if (isProgress) div.dataset.logKind = 'upload-progress';
+    consoleEl.appendChild(div);
+  }
   div.innerHTML = colorizeLine(line);
-  consoleEl.appendChild(div);
   if ($('autoScrollLog').checked) {
     consoleEl.scrollTop = consoleEl.scrollHeight;
   }
@@ -3012,6 +3037,9 @@ function openAppModal(app) {
   $('editAppName').value = app ? app.name : '';
   $('editAppType').value = app ? (app.type || 'jar') : 'jar';
   $('editAppWebDistDir').value = app ? (app.webDistDir || 'dist') : 'dist';
+  $('editAppWebUploadMode').value = app ? (app.webUploadMode || 'archive') : 'archive';
+  $('editAppWebArchivePath').value = app ? (app.webArchivePath || '') : '';
+  $('editAppWebCompressCmd').value = app ? (app.webCompressCmd || '') : '';
   $('editAppLocalBackup').checked = app ? app.localBackup !== false : true;
   $('editAppImage').value = app ? (app.image || '') : '';
   $('editAppImage').dataset.auto = app ? '0' : '1';
@@ -3071,17 +3099,67 @@ function toggleWebDistDir() {
   const isWeb = $('editAppType').value === 'web';
   const group = $('webDistDirGroup');
   if (group) group.classList.toggle('hidden', !isWeb);
+  const options = $('webOptionsGroup');
+  if (options) options.classList.toggle('hidden', !isWeb);
 
+  const label = $('editAppLocalArtifactLabel');
+  if (label) label.textContent = isWeb ? '本地编译产出目录 (LocalArtifactPath)' : '本地编译产出文件路径 (LocalArtifactPath)';
   const art = $('editAppLocalArtifactPath');
   if (art) {
     art.placeholder = isWeb
-      ? '如: dist.zip 或 web-dist.tar.gz'
+      ? '如: dist 或 build'
       : '如: target/order-service.jar 或 bin/app';
   }
+  const hint = $('editAppLocalArtifactHint');
+  if (hint) {
+    hint.textContent = isWeb
+      ? '可填相对源码目录的路径或绝对路径；目录直传上传该目录，压缩包模式在构建完成后压缩该目录'
+      : '可填相对源码目录的路径或绝对路径；免编译模式下也可直接读取此文件上传';
+  }
+  const btnText = $('pickArtifactBtnText');
+  if (btnText) btnText.textContent = isWeb ? '选择目录' : '选择文件';
+
+  toggleWebModeFields();
 
   const cmd = $('editAppBuildCmd');
   if (cmd && isWeb && !cmd.value.trim()) {
     cmd.value = 'cd {{.BuildDir}} && docker build -t {{.Image}}:{{.Tag}} .';
+  }
+}
+
+// 前端上传方式联动：archive 显示压缩包路径与压缩命令，dir 显示构建前清理说明
+function toggleWebModeFields() {
+  const modeEl = $('editAppWebUploadMode');
+  const mode = modeEl ? modeEl.value : 'archive';
+  ['webArchivePathGroup', 'webCompressCmdGroup'].forEach((id) => {
+    const el = $(id);
+    if (el) el.classList.toggle('hidden', mode !== 'archive');
+  });
+  const hint = $('webDirModeHint');
+  if (hint) hint.classList.toggle('hidden', mode !== 'dir');
+}
+
+function defaultWebArchiveName(ext) {
+  const raw = ($('editAppLocalArtifactPath').value || 'dist').trim().replace(/[\\/]+$/, '');
+  const base = raw.split(/[\\/]/).pop() || 'dist';
+  return base + ext;
+}
+
+function fillWebCompressPreset(kind) {
+  const cmdEl = $('editAppWebCompressCmd');
+  const pathEl = $('editAppWebArchivePath');
+  if (!cmdEl || !pathEl) return;
+  const currentPath = pathEl.value.trim();
+  if (kind === 'zip') {
+    cmdEl.value = 'cd {{.OutputDir}} && zip -qr {{.ArchivePath}} .';
+    if (!currentPath || /\.(tar\.gz|tgz)$/i.test(currentPath)) {
+      pathEl.value = defaultWebArchiveName('.zip');
+    }
+  } else {
+    cmdEl.value = 'tar -czf {{.ArchivePath}} -C {{.OutputDir}} .';
+    if (!currentPath || /\.zip$/i.test(currentPath)) {
+      pathEl.value = defaultWebArchiveName('.tar.gz');
+    }
   }
 }
 
@@ -3147,6 +3225,9 @@ async function saveApp() {
     name,
     type: $('editAppType').value,
     webDistDir: $('editAppType').value === 'web' ? ($('editAppWebDistDir').value.trim() || 'dist') : '',
+    webUploadMode: $('editAppType').value === 'web' ? ($('editAppWebUploadMode').value || 'archive') : '',
+    webArchivePath: $('editAppType').value === 'web' ? $('editAppWebArchivePath').value.trim() : '',
+    webCompressCmd: $('editAppType').value === 'web' ? $('editAppWebCompressCmd').value.trim() : '',
     localBackup: $('editAppLocalBackup').checked,
     serverId: $('editAppServerId').value,
     image: $('editAppImage').value.trim(),

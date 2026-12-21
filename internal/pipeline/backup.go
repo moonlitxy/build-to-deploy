@@ -97,6 +97,33 @@ func (r *pipelineRunner) backupExistingRemoteArtifact(w io.Writer, remotePath st
 	return nil
 }
 
+// backupExistingRemoteDir 目录直传前备份同名旧目录：服务器端完整复制一份，旧目录在新目录
+// 上传并原子替换前保持可用；目录不逐文件下载到本机备份目录，避免大前端目录重复传输。
+func (r *pipelineRunner) backupExistingRemoteDir(w io.Writer, remotePath string) error {
+	exists, err := r.remoteFileExists(r.ctx, remotePath)
+	if err != nil {
+		return fmt.Errorf("检查远程同名产物目录 (%s) 失败: %w", remotePath, err)
+	}
+	if !exists {
+		return nil
+	}
+	backupPath, err := r.nextRemoteBackupPath(r.ctx, remotePath, time.Now())
+	if err != nil {
+		return err
+	}
+	if r.app.LocalBackupEnabled() {
+		fmt.Fprintln(w, "目录产物跳过本机逐文件备份，已保留服务器端完整备份")
+	} else {
+		fmt.Fprintln(w, "本机备份已关闭，跳过下载旧产物副本")
+	}
+	cmd := fmt.Sprintf("cp -a %s %s", shellQuote(remotePath), shellQuote(backupPath))
+	if err := r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w); err != nil {
+		return fmt.Errorf("备份远程同名旧产物目录 (%s) 失败: %w", remotePath, err)
+	}
+	fmt.Fprintf(w, "✔ 已备份远程同名旧产物目录: %s -> %s\n", remotePath, backupPath)
+	return nil
+}
+
 // remoteFileMode 读取远程文件的八进制权限位（如 600）；读不到或格式异常返回空串
 func (r *pipelineRunner) remoteFileMode(ctx context.Context, remotePath string) string {
 	out, err := r.engine.SSH.ExecuteOutput(ctx, r.srv, fmt.Sprintf("stat -c '%%a' %s", shellQuote(remotePath)))

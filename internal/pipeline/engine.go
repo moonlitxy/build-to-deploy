@@ -385,9 +385,13 @@ func (e *Engine) InspectArtifact(app *config.AppConfig, src ArtifactSource) (*Ar
 		}
 		sha = up.SHA256
 	case src.LocalArtifact != "":
-		_, _, sum, err := fileStatAndSHA256(src.LocalArtifact)
+		_, _, sum, kind, err := artifactStatAndSHA256(app.Type, src.LocalArtifact)
 		if err != nil {
 			return nil, fmt.Errorf("读取本地产物失败 (%s): %w", src.LocalArtifact, err)
+		}
+		// archive 模式会在构建后再压缩，当前目录摘要不等于最终压缩包摘要，跳过发布前指纹比对
+		if kind == "dir" && app.Type == config.TypeWeb && app.WebUploadModeOrDefault() == config.WebUploadModeArchive {
+			return &ArtifactFingerprint{}, nil
 		}
 		sha = sum
 	}
@@ -476,6 +480,20 @@ func firstN(s string, n int) string {
 	return s[:n]
 }
 
+func formatByteSize(bytes int64) string {
+	if bytes < 1024 {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	value := float64(bytes)
+	unit := -1
+	for value >= 1024 && unit < len(units)-1 {
+		value /= 1024
+		unit++
+	}
+	return fmt.Sprintf("%.1f %s", value, units[unit])
+}
+
 // imageRefRe 镜像引用白名单（含 tag / digest）。Precheck 结果会进入回滚命令，必须校验
 var imageRefRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
 
@@ -526,6 +544,49 @@ func fileStatAndSHA256(path string) (string, int64, string, error) {
 		return "", 0, "", err
 	}
 	return filepath.Base(path), st.Size(), hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// artifactStatAndSHA256 按产物类型读取本地文件或前端目录产物；
+// 目录产物的摘要口径与 webbundle.ValidateDir / DirDigestCommand 保持一致。
+func artifactStatAndSHA256(appType, artifactPath string) (string, int64, string, string, error) {
+	st, err := os.Stat(artifactPath)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	if !st.IsDir() {
+		name, size, sum, err := fileStatAndSHA256(artifactPath)
+		return name, size, sum, "file", err
+	}
+	if appType != config.TypeWeb {
+		return "", 0, "", "", fmt.Errorf("产物路径 %s 是一个目录，请指定具体文件", artifactPath)
+	}
+	_, size, sum, err := webbundle.ValidateDir(artifactPath)
+	if err != nil {
+		return "", 0, "", "", err
+	}
+	return filepath.Base(artifactPath), size, sum, "dir", nil
+}
+
+func looksLikeArchivePath(p string) bool {
+	_, ok := webbundle.KindForName(p)
+	return ok
+}
+
+// initialArtifactKind 在流水线启动前判断产物形态；本地编译尚未产出时按 WebUploadMode 预判。
+func initialArtifactKind(app *config.AppConfig, artifactPath string) string {
+	if st, err := os.Stat(artifactPath); err == nil {
+		if st.IsDir() {
+			return "dir"
+		}
+		return "file"
+	}
+	if app.Type == config.TypeWeb && app.WebUploadModeOrDefault() == config.WebUploadModeDir {
+		return "dir"
+	}
+	if app.Type == config.TypeWeb && !looksLikeArchivePath(artifactPath) {
+		return "dir"
+	}
+	return "file"
 }
 
 func (e *Engine) StartDeploy(req StartRequest) (*store.Release, error) {
@@ -627,7 +688,7 @@ func (e *Engine) startDeploy(parent context.Context, req StartRequest) (*store.R
 		if localArtifact == "" {
 			return nil, errors.New("未选择上传文件，且应用未配置默认本地产物路径 (LocalArtifactPath)")
 		}
-		name, sz, sum, err := fileStatAndSHA256(localArtifact)
+		name, sz, sum, _, err := artifactStatAndSHA256(app.Type, localArtifact)
 		if err != nil {
 			return nil, fmt.Errorf("读取本地默认产物失败 (%s): %w", localArtifact, err)
 		} else {
@@ -642,6 +703,11 @@ func (e *Engine) startDeploy(parent context.Context, req StartRequest) (*store.R
 	// 文件名会被拼入远程 cp 命令，统一校验（上传接口已校验，这里兜底本地产物场景）
 	if err := upload.ValidateFileName(fileName); err != nil {
 		return nil, err
+	}
+	artifactKind := initialArtifactKind(app, localArtifact)
+
+	if app.Type == config.TypeWeb && app.WebUploadModeOrDefault() == config.WebUploadModeArchive && req.UploadID == "" {
+		stages = append(stages, store.Stage{Name: "package", Title: "压缩前端构建产物", Status: store.StatusPending})
 	}
 
 	stages = append(stages,
@@ -678,6 +744,7 @@ func (e *Engine) startDeploy(parent context.Context, req StartRequest) (*store.R
 		FileSize:     fileSize,
 		FileSHA256:   fileSHA256,
 		ArtifactPath: localArtifact,
+		ArtifactKind: artifactKind,
 		Force:        req.Force && len(pre.Conflicts) > 0,
 		Operator:     srv.User + "@" + srv.Host,
 		OperatorIP:   req.ClientIP,
@@ -876,6 +943,15 @@ func (r *pipelineRunner) update(fn func(rel *store.Release)) {
 	if err == nil {
 		r.hub.Publish(Event{Type: "release", Data: rel})
 	}
+}
+
+func (r *pipelineRunner) hasStage(name string) bool {
+	for _, s := range r.rel.Stages {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *pipelineRunner) stage(name string, fn func(w io.Writer) error) error {
@@ -1107,28 +1183,202 @@ func runLocalCommand(ctx context.Context, workDir, cmdStr string, w io.Writer) e
 	return c.Run()
 }
 
+func validateLocalCleanupTarget(target, projectDir string) error {
+	if strings.TrimSpace(target) == "" {
+		return errors.New("本地目录路径不能为空")
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("解析本地目录路径失败 (%s): %w", target, err)
+	}
+	abs = filepath.Clean(abs)
+	if abs == string(filepath.Separator) || (len(abs) == 3 && abs[1] == ':') {
+		return fmt.Errorf("拒绝对文件系统根目录执行删除: %s", abs)
+	}
+	if home, err := os.UserHomeDir(); err == nil && abs == filepath.Clean(home) {
+		return fmt.Errorf("拒绝删除用户主目录: %s", abs)
+	}
+	if strings.TrimSpace(projectDir) != "" {
+		pj, err := filepath.Abs(projectDir)
+		if err == nil {
+			pj = filepath.Clean(pj)
+			if abs == pj || strings.HasPrefix(pj, abs+string(os.PathSeparator)) {
+				return fmt.Errorf("拒绝删除项目目录或其上级目录: %s", abs)
+			}
+		}
+	}
+	return nil
+}
+
+func cleanLocalWebOutputDir(w io.Writer, outputPath, projectDir string) error {
+	if err := validateLocalCleanupTarget(outputPath, projectDir); err != nil {
+		return err
+	}
+	st, err := os.Lstat(outputPath)
+	if os.IsNotExist(err) {
+		fmt.Fprintf(w, "上次前端构建产物目录不存在，无需清理: %s\n", outputPath)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("检查上次前端构建产物目录失败 (%s): %w", outputPath, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("前端目录直传模式下，LocalArtifactPath 必须是普通目录: %s", outputPath)
+	}
+	fmt.Fprintf(w, "清理上次前端构建产物目录: %s\n", outputPath)
+	if err := os.RemoveAll(outputPath); err != nil {
+		return fmt.Errorf("清理上次前端构建产物目录失败 (%s): %w", outputPath, err)
+	}
+	fmt.Fprintf(w, "✔ 已删除上次前端构建产物目录: %s\n", outputPath)
+	return nil
+}
+
+func resolveWebArchivePath(app *config.AppConfig, outputDir string) string {
+	p := strings.TrimSpace(app.WebArchivePath)
+	if p == "" {
+		return filepath.Join(filepath.Dir(outputDir), filepath.Base(outputDir)+".tar.gz")
+	}
+	p = config.ExpandHome(p)
+	if !filepath.IsAbs(p) {
+		if proj := app.ResolveLocalProjectDir(); proj != "" {
+			p = filepath.Join(proj, p)
+		} else if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+	}
+	return filepath.Clean(p)
+}
+
+func renderWebCompressCmd(tplStr, projectDir, outputDir, archivePath string) (string, error) {
+	t, err := template.New("webcompress").Parse(tplStr)
+	if err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	data := map[string]any{
+		"LocalProjectDir": projectDir,
+		"OutputDir":       outputDir,
+		"OutputName":      filepath.Base(outputDir),
+		"ArchivePath":     archivePath,
+		"ArchiveName":     filepath.Base(archivePath),
+	}
+	if err := t.Execute(&buf, data); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// packageWebArtifact 在前端产物目录构建完成后执行本地压缩：
+// 先精确删除已存在的同名压缩包，再执行可配置的压缩命令，最后把发布产物切换为该压缩包。
+func (r *pipelineRunner) packageWebArtifact(w io.Writer) error {
+	source := r.artifact
+	st, err := os.Stat(source)
+	if err != nil {
+		return fmt.Errorf("压缩前端产物前读取构建输出失败 (%s): %w", source, err)
+	}
+	if !st.IsDir() {
+		name, size, sum, _, err := artifactStatAndSHA256(r.app.Type, source)
+		if err != nil {
+			return err
+		}
+		r.update(func(rel *store.Release) {
+			rel.FileName = name
+			rel.FileSize = size
+			rel.FileSHA256 = sum
+			rel.ArtifactKind = "file"
+		})
+		r.rel.FileName = name
+		r.rel.FileSize = size
+		r.rel.FileSHA256 = sum
+		r.rel.ArtifactKind = "file"
+		fmt.Fprintf(w, "检测到本地产物是压缩包，跳过本地压缩: %s\n", source)
+		return nil
+	}
+
+	projDir := r.app.ResolveLocalProjectDir()
+	archivePath := resolveWebArchivePath(r.app, source)
+	if err := validateLocalCleanupTarget(archivePath, projDir); err != nil {
+		return err
+	}
+	if filepath.Clean(archivePath) == filepath.Clean(source) {
+		return fmt.Errorf("前端压缩包路径不能与构建输出目录相同: %s", archivePath)
+	}
+	if st, err := os.Lstat(archivePath); err == nil {
+		if st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("前端压缩包路径不能是目录或符号链接: %s", archivePath)
+		}
+		if err := os.Remove(archivePath); err != nil {
+			return fmt.Errorf("删除旧前端压缩包失败 (%s): %w", archivePath, err)
+		}
+		fmt.Fprintf(w, "✔ 已删除旧前端压缩包: %s\n", archivePath)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("检查旧前端压缩包失败 (%s): %w", archivePath, err)
+	}
+
+	cmdStr := strings.TrimSpace(r.app.WebCompressCmd)
+	if cmdStr == "" {
+		cmdStr = "tar -czf {{.ArchivePath}} -C {{.OutputDir}} ."
+	}
+	rendered, err := renderWebCompressCmd(cmdStr, projDir, source, archivePath)
+	if err != nil {
+		return fmt.Errorf("渲染前端压缩命令失败: %w", err)
+	}
+	if projDir != "" {
+		fmt.Fprintf(w, "📂 本地项目工作目录: %s\n", projDir)
+	}
+	fmt.Fprintf(w, "$ %s\n", rendered)
+	if err := runLocalCommand(r.ctx, projDir, rendered, w); err != nil {
+		return fmt.Errorf("前端压缩命令执行失败: %w", err)
+	}
+
+	name, size, sum, _, err := artifactStatAndSHA256(r.app.Type, archivePath)
+	if err != nil {
+		return fmt.Errorf("压缩命令执行完成，但未找到压缩包 (%s): %w", archivePath, err)
+	}
+	if err := upload.ValidateFileName(name); err != nil {
+		return err
+	}
+	r.artifact = archivePath
+	r.update(func(rel *store.Release) {
+		rel.FileName = name
+		rel.FileSize = size
+		rel.FileSHA256 = sum
+		rel.ArtifactPath = archivePath
+		rel.ArtifactKind = "file"
+	})
+	r.rel.FileName = name
+	r.rel.FileSize = size
+	r.rel.FileSHA256 = sum
+	r.rel.ArtifactPath = archivePath
+	r.rel.ArtifactKind = "file"
+	fmt.Fprintf(w, "✔ 前端压缩完成: %s (%s, SHA256: %s)\n", archivePath, formatByteSize(size), sum[:12])
+	return nil
+}
+
 func stageOrder(name string) int {
 	switch name {
 	case "local_build":
 		return 0
-	case "validate":
+	case "package":
 		return 1
-	case "upload":
+	case "validate":
 		return 2
-	case "verify":
+	case "upload":
 		return 3
-	case "sync":
+	case "verify":
 		return 4
-	case "build":
+	case "sync":
 		return 5
-	case "consistency":
+	case "build":
 		return 6
-	case "push":
+	case "consistency":
 		return 7
-	case "deploy":
+	case "push":
 		return 8
-	case "rollout":
+	case "deploy":
 		return 9
+	case "rollout":
+		return 10
 	default:
 		return 100
 	}
@@ -1157,11 +1407,16 @@ func (r *pipelineRunner) run() error {
 	// 0. 本地一键编译阶段（当开启本地编译时）
 	if r.runLocalBuild && r.shouldRun("local_build") {
 		if err := r.stage("local_build", func(w io.Writer) error {
+			projDir := r.app.ResolveLocalProjectDir()
+			if r.app.Type == config.TypeWeb && r.app.WebUploadModeOrDefault() == config.WebUploadModeDir {
+				if err := cleanLocalWebOutputDir(w, r.app.ResolveLocalArtifactPath(), projDir); err != nil {
+					return err
+				}
+			}
 			cmd, err := r.renderCmd(r.app.LocalBuildCmd)
 			if err != nil {
 				return fmt.Errorf("渲染本地编译命令失败: %w", err)
 			}
-			projDir := r.app.ResolveLocalProjectDir()
 			if projDir != "" {
 				fmt.Fprintf(w, "📂 本地项目工作目录: %s\n", projDir)
 			}
@@ -1171,7 +1426,7 @@ func (r *pipelineRunner) run() error {
 				return fmt.Errorf("本地编译命令执行失败: %w", err)
 			}
 
-			name, sz, sum, err := fileStatAndSHA256(r.artifact)
+			name, sz, sum, kind, err := artifactStatAndSHA256(r.app.Type, r.artifact)
 			if err != nil {
 				return fmt.Errorf("本地编译完成，但未找到编译产物 (%s): %w", r.artifact, err)
 			}
@@ -1179,16 +1434,33 @@ func (r *pipelineRunner) run() error {
 				rel.FileName = name
 				rel.FileSize = sz
 				rel.FileSHA256 = sum
+				rel.ArtifactKind = kind
 			})
 			r.rel.FileName = name
 			r.rel.FileSize = sz
 			r.rel.FileSHA256 = sum
+			r.rel.ArtifactKind = kind
 			// 编译产物的文件名直接决定远程路径，统一套用与上传一致的白名单
 			if err := upload.ValidateFileName(name); err != nil {
 				return err
 			}
-			fmt.Fprintf(w, "✔ 本地编译成功! 产物: %s (%d bytes, SHA256: %s)\n", name, sz, sum[:12])
+			if kind == "dir" {
+				fmt.Fprintf(w, "✔ 本地编译成功! 输出目录: %s (%s, SHA256: %s)\n", r.artifact, formatByteSize(sz), sum[:12])
+			} else {
+				fmt.Fprintf(w, "✔ 本地编译成功! 产物: %s (%s, SHA256: %s)\n", name, formatByteSize(sz), sum[:12])
+			}
 			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	// 0.5 前端压缩阶段（archive 模式）：构建或选中输出目录后按配置命令压缩。
+	needsPackage := r.hasStage("package") ||
+		(r.app.Type == config.TypeWeb && r.rel.ArtifactKind == "dir" && r.app.WebUploadModeOrDefault() == config.WebUploadModeArchive)
+	if needsPackage && r.shouldRun("package") {
+		if err := r.stage("package", func(w io.Writer) error {
+			return r.packageWebArtifact(w)
 		}); err != nil {
 			return err
 		}
@@ -1241,6 +1513,12 @@ func (r *pipelineRunner) run() error {
 	remoteArtifactPath := fmt.Sprintf("%s/%s", r.app.ArtifactDir, r.rel.FileName)
 	if r.shouldRun("upload") {
 		if err := r.stage("upload", func(w io.Writer) error {
+			if r.rel.ArtifactKind == "dir" {
+				if err := r.backupExistingRemoteDir(w, remoteArtifactPath); err != nil {
+					return err
+				}
+				return r.uploadArtifactDir(w, remoteArtifactPath)
+			}
 			// 同名旧产物必须先备份（服务器端强制重命名，按开关另存本地副本），再上传新产物
 			if err := r.backupExistingRemoteArtifact(w, remoteArtifactPath); err != nil {
 				return err
@@ -1249,7 +1527,7 @@ func (r *pipelineRunner) run() error {
 			return r.engine.SSH.UploadFile(r.ctx, r.srv, r.artifact, remoteArtifactPath, func(up, total int64) {
 				pct := float64(up) / float64(total) * 100
 				if up%int64(1024*1024*2) == 0 || up == total {
-					fmt.Fprintf(w, "上传进度: %.1f%% (%d/%d bytes)\n", pct, up, total)
+					fmt.Fprintf(w, "上传进度: %.1f%% (%s / %s)\n", pct, formatByteSize(up), formatByteSize(total))
 				}
 			})
 		}); err != nil {
@@ -1273,6 +1551,15 @@ func (r *pipelineRunner) run() error {
 			if r.app.Type == config.TypeWeb {
 				distName := r.app.WebDistDirOrDefault()
 				distDir := path.Join(r.app.BuildDir, distName)
+				if r.rel.ArtifactKind == "dir" {
+					cmd, err := webbundle.SyncDirCommand(remoteArtifactPath, r.app.BuildDir, distName)
+					if err != nil {
+						return err
+					}
+					fmt.Fprintf(w, "同步前端产物目录: %s -> %s\n", remoteArtifactPath, distDir)
+					fmt.Fprintf(w, "$ %s\n", cmd)
+					return r.engine.SSH.RunCommand(r.ctx, r.srv, cmd, w)
+				}
 				cmd, err := webbundle.ExtractCommand(remoteArtifactPath, r.app.BuildDir, distName)
 				if err != nil {
 					return err
@@ -1718,6 +2005,26 @@ func (r *pipelineRunner) refsForImage(cur string) []string {
 // verifyRemoteArtifact 校验远端产物文件的 SHA256 与本地一致。
 // 用 sha256sum 而非 cmp：远端不需要回传文件内容，且能给出可读的差异信息。
 func (r *pipelineRunner) verifyRemoteArtifact(w io.Writer, remotePath string) error {
+	if r.rel.ArtifactKind == "dir" {
+		cmd := webbundle.DirDigestCommand(remotePath)
+		out, err := r.engine.SSH.ExecuteOutput(r.ctx, r.srv, cmd)
+		if err != nil {
+			fmt.Fprintf(w, "[警告] 无法计算远端目录产物摘要，跳过一致性校验: %v\n", err)
+			return nil
+		}
+		fields := strings.Fields(out)
+		if len(fields) == 0 {
+			fmt.Fprintln(w, "[警告] 远端目录产物摘要为空，跳过一致性校验")
+			return nil
+		}
+		if !strings.EqualFold(fields[0], r.rel.FileSHA256) {
+			return fmt.Errorf("远端目录产物 %s 的摘要 (%s) 与本次上传的内容 (%s) 不一致，"+
+				"可能被其它应用或进程覆盖；请为每个应用配置独立的产物目录后重试",
+				remotePath, firstN(fields[0], 12), firstN(r.rel.FileSHA256, 12))
+		}
+		fmt.Fprintf(w, "✔ 远端目录产物校验通过 (SHA256: %s)\n", firstN(fields[0], 12))
+		return nil
+	}
 	cmd := fmt.Sprintf("sha256sum %s", shellQuote(remotePath))
 	out, err := r.engine.SSH.ExecuteOutput(r.ctx, r.srv, cmd)
 	if err != nil {
@@ -1735,6 +2042,61 @@ func (r *pipelineRunner) verifyRemoteArtifact(w io.Writer, remotePath string) er
 			remotePath, firstN(fields[0], 12), firstN(r.rel.FileSHA256, 12))
 	}
 	fmt.Fprintf(w, "✔ 远端产物校验通过 (SHA256: %s)\n", firstN(fields[0], 12))
+	return nil
+}
+
+// uploadArtifactDir 通过现有 SFTP 单文件上传接口递归上传目录：先写入同目录临时目录，
+// 全部成功后再原子替换目标目录，避免上传中断留下半套前端文件。
+func (r *pipelineRunner) uploadArtifactDir(w io.Writer, remotePath string) error {
+	files, total, err := webbundle.ListDirFiles(r.artifact)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return errors.New("前端产物目录是空的，没有可上传的文件")
+	}
+	tempPath := path.Join(path.Dir(remotePath), "."+path.Base(remotePath)+".upload-"+r.rel.ID)
+	if err := r.engine.SSH.RunCommand(r.ctx, r.srv, "rm -rf "+shellQuote(tempPath), w); err != nil {
+		return fmt.Errorf("清理远端临时产物目录失败 (%s): %w", tempPath, err)
+	}
+	fmt.Fprintf(w, "正在通过 SFTP 上传目录到远程服务器: %s (%d 个文件, %s) ...\n", remotePath, len(files), formatByteSize(total))
+	var uploaded int64
+	lastReported := int64(-1)
+	report := func(cur int64) {
+		if total <= 0 {
+			return
+		}
+		if cur%int64(1024*1024*2) == 0 || cur == total {
+			lastReported = cur
+			fmt.Fprintf(w, "上传进度: %.1f%% (%s / %s)\n", float64(cur)/float64(total)*100, formatByteSize(cur), formatByteSize(total))
+		}
+	}
+	for _, f := range files {
+		if err := r.ctx.Err(); err != nil {
+			_ = r.engine.SSH.RunCommand(context.Background(), r.srv, "rm -rf "+shellQuote(tempPath), io.Discard)
+			return err
+		}
+		localFile := filepath.Join(r.artifact, filepath.FromSlash(f.Rel))
+		remoteFile := path.Join(tempPath, f.Rel)
+		base := uploaded
+		if err := r.engine.SSH.UploadFile(r.ctx, r.srv, localFile, remoteFile, func(up, _ int64) {
+			report(base + up)
+		}); err != nil {
+			_ = r.engine.SSH.RunCommand(context.Background(), r.srv, "rm -rf "+shellQuote(tempPath), io.Discard)
+			return fmt.Errorf("上传前端产物文件 %s 失败: %w", f.Rel, err)
+		}
+		uploaded += f.Size
+	}
+	if total > 0 && lastReported != total {
+		fmt.Fprintf(w, "上传进度: 100.0%% (%s / %s)\n", formatByteSize(total), formatByteSize(total))
+	}
+	replaceCmd := fmt.Sprintf("rm -rf %s && mv %s %s",
+		shellQuote(remotePath), shellQuote(tempPath), shellQuote(remotePath))
+	if err := r.engine.SSH.RunCommand(r.ctx, r.srv, replaceCmd, w); err != nil {
+		_ = r.engine.SSH.RunCommand(context.Background(), r.srv, "rm -rf "+shellQuote(tempPath), io.Discard)
+		return fmt.Errorf("替换远端前端产物目录失败 (%s): %w", remotePath, err)
+	}
+	fmt.Fprintf(w, "✔ 前端产物目录上传完成: %s\n", remotePath)
 	return nil
 }
 
@@ -2246,7 +2608,7 @@ func failedReleaseStage(rel *store.Release) string {
 
 func retryStartStage(stage string) string {
 	switch stage {
-	case "local_build", "validate", "upload", "sync", "build", "push", "deploy", "rollout":
+	case "local_build", "package", "validate", "upload", "sync", "build", "push", "deploy", "rollout":
 		return stage
 	case "verify":
 		// 远端校验失败通常意味着文件不完整，必须从重新上传开始。
@@ -2289,7 +2651,7 @@ func (e *Engine) RetryRelease(id string) (*store.Release, error) {
 	}
 
 	artifact := rel.ArtifactPath
-	if startAt == "local_build" {
+	if startAt == "local_build" || startAt == "package" {
 		artifact = app.ResolveLocalArtifactPath()
 		if artifact == "" {
 			return nil, errors.New("应用未配置本地产物路径，无法重试本地编译阶段")
@@ -2447,6 +2809,16 @@ func validateK8sTarget(app *config.AppConfig) error {
 
 // validateArtifact 校验产物内容；fileName 只用于 web 压缩包的扩展名判断（分片上传的临时文件是 .part）
 func validateArtifact(w io.Writer, appType, fileName, path string) error {
+	if appType == config.TypeWeb {
+		if st, err := os.Stat(path); err == nil && st.IsDir() {
+			count, _, _, err := webbundle.ValidateDir(path)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "✔ 前端目录产物校验通过（共 %d 个文件）\n", count)
+			return nil
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("无法读取产物文件: %w", err)

@@ -23,9 +23,16 @@ apps:
     name: "order-service"
     description: "订单服务 (Java Jar)"
     serverId: "prod-server"
-    type: "jar"             # jar / go / binary / web（web = 前端静态压缩包）
-    # web 类型专用：压缩包原样解压到 buildDir/webDistDir，Dockerfile 里 COPY 该目录
+    type: "jar"             # jar / go / binary / web（web = 前端静态站点，支持目录或压缩包）
+    # web 类型专用：产物同步到 buildDir/webDistDir，Dockerfile 里 COPY 该目录
     # webDistDir: "dist"
+    # 前端上传方式：archive = 本地构建后压缩再上传（默认），dir = 目录直传不压缩；
+    # 目录直传时每次本地构建前会先删除上次构建产物目录（localArtifactPath）
+    # webUploadMode: "archive"
+    # archive 模式的本地压缩包路径（相对 localProjectDir 或绝对路径），每次压缩前先删除该旧压缩包
+    # webArchivePath: "dist.tar.gz"
+    # archive 模式的本地压缩命令模板，支持 {{.OutputDir}} / {{.ArchivePath}} / {{.ArchiveName}}
+    # webCompressCmd: "tar -czf {{.ArchivePath}} -C {{.OutputDir}} ."
 
     # 0. 本地编译与产物配置（可选：支持一键执行本地编译后上传，也可跳过编译直接上传已有产物）
     localProjectDir: "~/workspace/order-service"     # 本地源码目录

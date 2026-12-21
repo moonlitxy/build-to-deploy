@@ -635,7 +635,7 @@
             <option value="jar">Java (jar)</option>
             <option value="go">Go 二进制 (Linux ELF)</option>
             <option value="binary">通用可执行二进制</option>
-            <option value="web">前端静态包 (zip / tar.gz)</option>
+            <option value="web">前端静态站点 (目录 / 压缩包)</option>
           </select>
         </div>
         <div class="form-group flex-1">
@@ -668,18 +668,52 @@
             <div class="hint">执行本地编译命令时的工作目录，支持手动填写或点击选择</div>
           </div>
           <div class="form-group flex-1">
-            <label>本地编译产出文件路径 (LocalArtifactPath)</label>
+            <label id="editAppLocalArtifactLabel">本地编译产出文件路径 (LocalArtifactPath)</label>
             <div class="input-with-btn">
               <input type="text" id="editAppLocalArtifactPath" placeholder="如: target/order-service.jar 或 bin/app">
-              <button type="button" class="btn btn-secondary btn-picker" id="pickArtifactFileBtn"><svg class="icon"><use href="#i-file"/></svg>选择文件</button>
+              <button type="button" class="btn btn-secondary btn-picker" id="pickArtifactFileBtn"><svg class="icon"><use href="#i-file"/></svg><span id="pickArtifactBtnText">选择文件</span></button>
             </div>
-            <div class="hint">可填相对源码目录的路径或绝对路径；免编译模式下也可直接读取此文件上传</div>
+            <div class="hint" id="editAppLocalArtifactHint">可填相对源码目录的路径或绝对路径；免编译模式下也可直接读取此文件上传</div>
           </div>
         </div>
         <div class="form-group" style="margin-bottom:0;">
           <label>本地编译命令 (LocalBuildCmd 模板)</label>
           <input type="text" id="editAppLocalBuildCmd" placeholder="如: mvn clean package -DskipTests 或 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/app .">
           <div class="hint">在本地电脑执行的编译命令，编译完成后自动提取上述产物经 SFTP 上传至部署服务器</div>
+        </div>
+      </div>
+
+      <!-- 前端产物打包与上传方式 -->
+      <div class="highlight-config-box hidden" id="webOptionsGroup">
+        <h4><svg class="icon"><use href="#i-folder"/></svg>前端构建产物打包与上传</h4>
+        <div class="form-row">
+          <div class="form-group flex-1">
+            <label>前端产物上传方式 (WebUploadMode)</label>
+            <select id="editAppWebUploadMode">
+              <option value="archive">压缩包上传（构建完成后压缩）</option>
+              <option value="dir">目录直传（不压缩）</option>
+            </select>
+            <div class="hint">压缩包模式：本地构建完成后先压缩再上传，远端解压到 BuildDir/WebDistDir；目录模式：直接递归上传整个目录，远端复制到 BuildDir/WebDistDir</div>
+          </div>
+          <div class="form-group flex-1" id="webArchivePathGroup">
+            <label>本地压缩包路径 (WebArchivePath)</label>
+            <input type="text" id="editAppWebArchivePath" placeholder="如: dist.tar.gz（相对项目目录）">
+            <div class="hint">每次压缩前会精确删除该路径下已存在的旧压缩包；留空默认使用产物目录同级的 <code>&lt;目录名&gt;.tar.gz</code></div>
+          </div>
+        </div>
+        <div class="form-group" id="webCompressCmdGroup" style="margin-bottom:0;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <label style="margin-bottom:0;">本地压缩命令 (WebCompressCmd 模板)</label>
+            <div style="display:flex;gap:10px;">
+              <button type="button" class="btn-link-sm" id="tplWebCompressTarBtn">预设: tar.gz</button>
+              <button type="button" class="btn-link-sm" id="tplWebCompressZipBtn">预设: zip</button>
+            </div>
+          </div>
+          <input type="text" id="editAppWebCompressCmd" placeholder="tar -czf {{.ArchivePath}} -C {{.OutputDir}} .">
+          <div class="hint">支持变量: <code>{{.OutputDir}}</code> (构建输出目录), <code>{{.ArchivePath}}</code> (压缩包完整路径), <code>{{.ArchiveName}}</code>, <code>{{.LocalProjectDir}}</code>；留空默认 tar.gz</div>
+        </div>
+        <div class="form-group hidden" id="webDirModeHint" style="margin-bottom:0;">
+          <div class="hint">目录直传模式：每次执行本地编译前，会先检查并删除上次构建产物目录（LocalArtifactPath），再重新编译。</div>
         </div>
       </div>
 
@@ -714,9 +748,9 @@
           </div>
         </div>
         <div class="form-group hidden" id="webDistDirGroup" style="margin-bottom:0;">
-          <label>前端解压目录 (WebDistDir，仅前端静态包)</label>
+          <label>前端构建输出目录名 (WebDistDir，仅前端静态站点)</label>
           <input type="text" id="editAppWebDistDir" placeholder="如: dist 或 web-dist">
-          <div class="hint">压缩包原样解压到 BuildDir/该目录，Dockerfile 里 COPY 同名目录；不同服务可以不同</div>
+          <div class="hint">压缩包解压或目录直传同步到 BuildDir/该目录，Dockerfile 里 COPY 同名目录；不同服务可以不同</div>
         </div>
         <div class="form-group" style="margin-bottom:0;margin-top:12px;">
           <label style="display:flex;align-items:center;gap:8px;font-weight:500;cursor:pointer;">

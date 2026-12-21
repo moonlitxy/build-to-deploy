@@ -6,12 +6,16 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"build-to-deploy/internal/sshpool"
@@ -162,12 +166,110 @@ func safeMemberName(name string) bool {
 	return true
 }
 
-// ExtractCommand 生成远程解压命令：只清理并重建 buildDir 下的 distName 子目录。
-func ExtractCommand(archivePath, buildDir, distName string) (string, error) {
-	kind, ok := KindForName(archivePath)
-	if !ok {
-		return "", fmt.Errorf("不支持的前端压缩包格式: %s", path.Base(archivePath))
+// DirFile 目录产物中的单个普通文件（相对于产物目录的路径与字节数）。
+type DirFile struct {
+	Rel  string
+	Size int64
+}
+
+// ListDirFiles 校验前端产物目录：只允许普通文件与目录，拒绝符号链接、特殊文件与非法路径。
+func ListDirFiles(dir string) ([]DirFile, int64, error) {
+	st, err := os.Stat(dir)
+	if err != nil {
+		return nil, 0, fmt.Errorf("读取前端产物目录失败: %w", err)
 	}
+	if !st.IsDir() {
+		return nil, 0, fmt.Errorf("前端产物不是目录: %s", dir)
+	}
+	var files []DirFile
+	var total int64
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == dir {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if !safeMemberName(relSlash) {
+			return fmt.Errorf("前端产物目录包含非法路径 %q", relSlash)
+		}
+		if strings.ContainsFunc(relSlash, func(r rune) bool { return r < 0x20 || r == 0x7f || r == '\\' }) {
+			return fmt.Errorf("前端产物目录包含控制字符或反斜杠，无法可靠上传与校验: %q", relSlash)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("前端产物目录包含符号链接 %q，已拒绝", relSlash)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("前端产物目录包含特殊文件 %q，已拒绝", relSlash)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		files = append(files, DirFile{Rel: relSlash, Size: info.Size()})
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Rel < files[j].Rel })
+	return files, total, nil
+}
+
+// ValidateDir 校验前端目录产物并计算稳定摘要：与远端命令 DirDigestCommand 输出一致。
+func ValidateDir(dir string) (fileCount int, totalSize int64, digest string, err error) {
+	files, total, err := ListDirFiles(dir)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if len(files) == 0 {
+		return 0, 0, "", errors.New("前端产物目录是空的，没有可部署的文件")
+	}
+	lines := make([]string, 0, len(files))
+	for _, f := range files {
+		sum, err := fileSHA256(filepath.Join(dir, filepath.FromSlash(f.Rel)))
+		if err != nil {
+			return 0, 0, "", fmt.Errorf("读取前端产物文件 %s 失败: %w", f.Rel, err)
+		}
+		lines = append(lines, fmt.Sprintf("%x  ./%s\n", sum, f.Rel))
+	}
+	sort.Strings(lines)
+	h := sha256.New()
+	for _, line := range lines {
+		_, _ = io.WriteString(h, line)
+	}
+	return len(files), total, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileSHA256(filePath string) ([]byte, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
+}
+
+// DirDigestCommand 生成远端目录摘要命令，输出格式与 ValidateDir 的摘要口径一致。
+func DirDigestCommand(remoteDir string) string {
+	return fmt.Sprintf("cd %s && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort | sha256sum",
+		sshpool.ShellQuote(strings.TrimRight(remoteDir, "/")))
+}
+
+func webTargetDir(buildDir, distName string) (string, error) {
 	if strings.TrimSpace(distName) == "" {
 		return "", errors.New("前端解压目录不能为空")
 	}
@@ -179,6 +281,19 @@ func ExtractCommand(archivePath, buildDir, distName string) (string, error) {
 	if target != base+"/"+distName {
 		return "", fmt.Errorf("前端解压目录越界: %q", distName)
 	}
+	return target, nil
+}
+
+// ExtractCommand 生成远程解压命令：只清理并重建 buildDir 下的 distName 子目录。
+func ExtractCommand(archivePath, buildDir, distName string) (string, error) {
+	kind, ok := KindForName(archivePath)
+	if !ok {
+		return "", fmt.Errorf("不支持的前端压缩包格式: %s", path.Base(archivePath))
+	}
+	target, err := webTargetDir(buildDir, distName)
+	if err != nil {
+		return "", err
+	}
 	reset := fmt.Sprintf("rm -rf %s && mkdir -p %s", sshpool.ShellQuote(target), sshpool.ShellQuote(target))
 	switch kind {
 	case KindZip:
@@ -186,4 +301,19 @@ func ExtractCommand(archivePath, buildDir, distName string) (string, error) {
 	default:
 		return fmt.Sprintf("%s && tar -xzf %s -C %s", reset, sshpool.ShellQuote(archivePath), sshpool.ShellQuote(target)), nil
 	}
+}
+
+// SyncDirCommand 生成目录直传的远端同步命令：清空构建目录下的目标目录后原样复制上传目录。
+func SyncDirCommand(remoteDir, buildDir, distName string) (string, error) {
+	target, err := webTargetDir(buildDir, distName)
+	if err != nil {
+		return "", err
+	}
+	src := strings.TrimRight(remoteDir, "/")
+	if src == "" {
+		return "", errors.New("远端产物目录不能为空")
+	}
+	return fmt.Sprintf("rm -rf %s && mkdir -p %s && cp -a %s %s",
+		sshpool.ShellQuote(target), sshpool.ShellQuote(target),
+		sshpool.ShellQuote(src+"/."), sshpool.ShellQuote(target+"/")), nil
 }

@@ -780,11 +780,28 @@ func (s *Server) inspectLocalArtifact(w http.ResponseWriter, r *http.Request) {
 		"exists":        false,
 	}
 	if resolved != "" {
-		if st, err := os.Stat(resolved); err == nil && !st.IsDir() {
+		if st, err := os.Stat(resolved); err == nil {
 			res["exists"] = true
 			res["fileName"] = st.Name()
-			res["size"] = st.Size()
 			res["modTime"] = st.ModTime()
+			res["isDir"] = st.IsDir()
+			if st.IsDir() {
+				var total int64
+				_ = filepath.WalkDir(resolved, func(p string, d fs.DirEntry, err error) error {
+					if err != nil {
+						return nil
+					}
+					if d.Type().IsRegular() {
+						if info, infoErr := d.Info(); infoErr == nil {
+							total += info.Size()
+						}
+					}
+					return nil
+				})
+				res["size"] = total
+			} else {
+				res["size"] = st.Size()
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, res)
